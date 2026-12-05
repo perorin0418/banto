@@ -16,6 +16,53 @@ const THEMES: { id: Theme; label: string }[] = [
   { id: "dark", label: "ダーク" },
 ];
 
+/** チャットで送るキー。ほかの Enter は改行になる。 */
+type SendKey = "ctrl" | "enter" | "shift" | "alt";
+const SEND_KEYS: { id: SendKey; label: string; newline: string }[] = [
+  { id: "ctrl", label: "Ctrl+Enter", newline: "Enter" },
+  { id: "enter", label: "Enter", newline: "Shift+Enter" },
+  { id: "shift", label: "Shift+Enter", newline: "Enter" },
+  { id: "alt", label: "Alt+Enter", newline: "Enter" },
+];
+
+/** 送るキーの設定。選んだものはこの端末に覚えておく（既定は Ctrl+Enter）。 */
+function useSendKey(): [SendKey, (k: SendKey) => void] {
+  const [key, setKey] = useState<SendKey>(() => {
+    try {
+      const k = localStorage.getItem("banto.sendKey");
+      if (SEND_KEYS.some((x) => x.id === k)) return k as SendKey;
+    } catch {
+      /* 覚えられない環境では既定のまま */
+    }
+    return "ctrl";
+  });
+  const set = (k: SendKey) => {
+    setKey(k);
+    try {
+      localStorage.setItem("banto.sendKey", k);
+    } catch {
+      /* 覚えられなくても、この画面では効く */
+    }
+  };
+  return [key, set];
+}
+
+/** 押したキーが「送る」か。日本語入力の変換中の Enter は数えない。 */
+function isSendKey(e: React.KeyboardEvent, key: SendKey): boolean {
+  if (e.key !== "Enter" || e.nativeEvent.isComposing) return false;
+  const ctrl = e.ctrlKey || e.metaKey;
+  switch (key) {
+    case "ctrl":
+      return ctrl && !e.shiftKey && !e.altKey;
+    case "enter":
+      return !ctrl && !e.shiftKey && !e.altKey;
+    case "shift":
+      return e.shiftKey && !ctrl && !e.altKey;
+    case "alt":
+      return e.altKey && !ctrl && !e.shiftKey;
+  }
+}
+
 /** 画面の色（自動・ライト・ダーク）。選んだものはこの端末に覚えておく。 */
 function useTheme(): [Theme, (t: Theme) => void] {
   const [theme, setTheme] = useState<Theme>(() => {
@@ -130,6 +177,7 @@ export default function App() {
   const [ask, setAsk] = useState<Ask | null>(null);
   const [busy, setBusy] = useState(false);
   const [theme, setTheme] = useTheme();
+  const [sendKey, setSendKey] = useSendKey();
   const [setupOpen, setSetupOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [update, setUpdate] = useState<UpdateState | null>(null);
@@ -318,6 +366,7 @@ export default function App() {
           </div>
           {sideTab === "chat" ? (
             <ChatPanel
+              sendKey={sendKey}
               chat={ov.chat}
               approvals={ov.approvals.filter((a) => a.card === null)}
               manager={manager}
@@ -376,7 +425,9 @@ export default function App() {
       </main>
 
       {archiveOpen && <ArchiveDialog onClose={() => setArchiveOpen(false)} onOpen={setDetail} onChanged={refresh} />}
-      {setupOpen && <SetupDialog onClose={() => setSetupOpen(false)} onSaved={refresh} />}
+      {setupOpen && (
+        <SetupDialog onClose={() => setSetupOpen(false)} onSaved={refresh} sendKey={sendKey} onSendKey={setSendKey} />
+      )}
       {detail && <CardDialog card={detail} onClose={() => setDetail(null)} />}
       {ask && <AskDialog ask={ask} onClose={() => setAsk(null)} onError={setError} after={refresh} />}
       {term && <TerminalPane name={term} onClose={() => setTerm(null)} />}
@@ -598,6 +649,7 @@ function ChatPanel(props: {
   chat: ChatEntry[];
   approvals: Approval[];
   manager: SessionView | undefined;
+  sendKey: SendKey;
   managerModel: string | null;
   onModel: (model: string | null) => void;
   tokenSet: boolean;
@@ -712,10 +764,17 @@ function ChatPanel(props: {
         <textarea
           rows={3}
           value={text}
-          placeholder={props.tokenSet ? "番頭に話しかける（Enter で送る、Shift+Enter で改行）" : "先に「設定」でトークンを入れてください"}
+          placeholder={
+            props.tokenSet
+              ? (() => {
+                  const k = SEND_KEYS.find((x) => x.id === props.sendKey)!;
+                  return `番頭に話しかける（${k.label} で送る、${k.newline} で改行）`;
+                })()
+              : "先に「設定」でトークンを入れてください"
+          }
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (isSendKey(e, props.sendKey)) {
               e.preventDefault();
               send();
             }
@@ -743,9 +802,9 @@ function ModelList() {
 }
 
 /** 設定: 作業種別（ワーカーの種類ごとのプロファイルと作業ディレクトリ）と、Claude Code のトークン。タブで分ける。 */
-function SetupDialog(props: { onClose: () => void; onSaved: () => void }) {
+function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey: SendKey; onSendKey: (k: SendKey) => void }) {
   const [cur, setCur] = useState<SetupView | null>(null);
-  const [tab, setTab] = useState<"types" | "common" | "manager" | "token" | "paths">("types");
+  const [tab, setTab] = useState<"types" | "common" | "manager" | "token" | "keys" | "paths">("types");
   const [common, setCommon] = useState("");
   const [managerModel, setManagerModel] = useState("");
   const [types, setTypes] = useState<WorkType[]>([]);
@@ -807,6 +866,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void }) {
     { id: "common", label: "共通の指示" },
     { id: "manager", label: "番頭" },
     { id: "token", label: "Claude Code" },
+    { id: "keys", label: "キー" },
     { id: "paths", label: "情報" },
   ];
   return (
@@ -950,6 +1010,21 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void }) {
               <p className="muted small">
                 端末で <code>claude setup-token</code> を実行すると作れます（Claude のサブスクリプションで使えます）。データディレクトリの claude-token に保存し、各セッションに渡します。
               </p>
+            </div>
+          )}
+
+          {tab === "keys" && (
+            <div className="settings-body">
+              <div className="field" role="radiogroup" aria-label="チャットで送るキー">
+                <span>チャットで送るキー（ほかの Enter は改行。日本語入力の変換中の Enter では送りません）</span>
+                {SEND_KEYS.map((k) => (
+                  <label className="check" key={k.id}>
+                    <input type="radio" name="send-key" checked={props.sendKey === k.id} onChange={() => props.onSendKey(k.id)} />
+                    {k.label} で送る（{k.newline} で改行）
+                  </label>
+                ))}
+              </div>
+              <p className="muted small">選んだ時点で効き、この端末に覚えておきます（「保存」は要りません）。</p>
             </div>
           )}
 
