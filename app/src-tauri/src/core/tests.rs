@@ -1,0 +1,1287 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use super::*;
+
+#[derive(Clone, Default)]
+struct Fake {
+    calls: Arc<Mutex<Vec<String>>>,
+    sessions: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Fake {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn sent(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("send "))
+            .collect()
+    }
+}
+
+impl Runtime for Fake {
+    fn ensure_container(&self, spec: &ContainerSpec) -> Result<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("ensure {} ro={}", spec.profile, spec.read_only));
+        if !spec.mounts.is_empty() {
+            let m: Vec<String> = spec
+                .mounts
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{}>{}{}",
+                        m.src,
+                        m.dst,
+                        if m.read_only { ":ro" } else { "" }
+                    )
+                })
+                .collect();
+            self.calls.lock().unwrap().push(format!(
+                "mounts {} at {} {}",
+                spec.profile,
+                spec.workdir,
+                m.join(",")
+            ));
+        }
+        Ok(format!("c-{}", spec.profile))
+    }
+    fn exec(&self, container: &str, command: &[String]) -> Result<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("exec {container} {}", command.join(" ")));
+        Ok(())
+    }
+    fn start_session(
+        &self,
+        container: &str,
+        name: &str,
+        command: &[String],
+        start_dir: Option<&str>,
+    ) -> Result<()> {
+        if let Some(d) = start_dir {
+            self.calls.lock().unwrap().push(format!("cwd {name} {d}"));
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("start {container} {name} {}", command.join(" ")));
+        self.sessions.lock().unwrap().insert(name.into());
+        Ok(())
+    }
+    fn has_session(&self, _: &str, name: &str) -> Result<bool> {
+        Ok(self.sessions.lock().unwrap().contains(name))
+    }
+    fn kill_session(&self, _: &str, name: &str) -> Result<()> {
+        self.calls.lock().unwrap().push(format!("kill {name}"));
+        self.sessions.lock().unwrap().remove(name);
+        Ok(())
+    }
+    fn send_line(&self, _: &str, name: &str, text: &str) -> Result<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("send {name} {text}"));
+        Ok(())
+    }
+    fn remove_container(&self, profile: &str, _: &str) -> Result<()> {
+        self.calls.lock().unwrap().push(format!("rm {profile}"));
+        Ok(())
+    }
+    fn attach_command(&self, _: &str, _: &str, _: &str) -> (String, Vec<String>, String) {
+        ("true".into(), vec![], ".".into())
+    }
+}
+
+struct T {
+    _dir: tempfile::TempDir,
+    core: Core,
+    fake: Fake,
+    workdir: String,
+}
+
+fn setup(extra_rules: &str) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).unwrap();
+    let workdir = workdir.display().to_string();
+    let paths = Paths {
+        data: dir.path().join("data"),
+        koya_profiles: Some(dir.path().join("koya-profiles")),
+    };
+    paths.prepare().unwrap();
+    fs::write(
+        paths.rules(),
+        format!(
+            r#"
+patrol_minutes: 0
+routes:
+  - {{ from: manager, to: "worker-*" }}
+  - {{ from: "worker-*", to: manager }}
+  - {{ from: manager, to: banto }}
+limits: {{ max_workers: 1, max_starts_per_day: 10 }}
+manager: {{ workdir: '{workdir}' }}
+workers:
+  - {{ profile: banto-dev, workdirs: ['{workdir}'], skip_permissions: true }}
+{extra_rules}"#
+        ),
+    )
+    .unwrap();
+    let fake = Fake::default();
+    let core = Core::new_in_memory(paths, Box::new(fake.clone())).unwrap();
+    T {
+        _dir: dir,
+        core,
+        fake,
+        workdir,
+    }
+}
+
+impl T {
+    fn sbox(&self, name: &str) -> SessionBox {
+        let g = self.core.inner.lock().unwrap();
+        SessionBox::new(g.0.session(name).unwrap().unwrap().box_dir)
+    }
+    fn set_state(&self, name: &str, s: State) {
+        self.sbox(name).write_status(&Status::now(s, None)).unwrap();
+    }
+    fn send(&self, from: &str, m: Message) {
+        self.sbox(from).put_outbox(&m).unwrap();
+    }
+    fn inbox_bodies(&self, name: &str) -> Vec<String> {
+        self.sbox(name)
+            .list_inbox()
+            .unwrap()
+            .into_iter()
+            .map(|(_, m)| m.body.unwrap_or_default())
+            .collect()
+    }
+    fn start_req(&self, name: &str, card: Option<i64>) -> Message {
+        Message::request(
+            "manager",
+            Request::StartWorker {
+                profile: "banto-dev".into(),
+                workdir: self.workdir.clone(),
+                name: name.into(),
+                card,
+                instruction: "README を直して".into(),
+                model: None,
+                extra_dirs: vec![],
+            },
+        )
+    }
+}
+
+#[test]
+fn manager_starts_read_only_with_prompt() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let calls = t.fake.calls();
+    assert_eq!(calls[0], "ensure banto-manager ro=true");
+    assert_eq!(
+        calls[1],
+        "exec c-banto-manager /banto-bin/banto-mailbox prepare"
+    );
+    assert!(calls[2].contains("--append-system-prompt-file /banto/manager/prompt.md"));
+    assert!(!calls[2].contains("--dangerously-skip-permissions"));
+    let root = t.sbox("manager").root().to_path_buf();
+    assert!(root.join("mcp.json").exists());
+    let settings = fs::read_to_string(root.join("settings.json")).unwrap();
+    assert!(!settings.contains("skipDangerousModePermissionPrompt"));
+    assert!(t.core.start_manager().is_err(), "二重に起動しない");
+}
+
+#[test]
+fn token_file_is_passed_as_secret() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    // トークンが無いと、渡さずにログに残す
+    assert!(t.fake.calls()[2].starts_with("start c-banto-manager manager env "));
+    assert!(!t.sbox("manager").root().join(".secrets").exists());
+    t.core.stop_session("manager").unwrap();
+    fs::write(t.core.paths.token(), "  tok-123\n").unwrap();
+    t.core.start_manager().unwrap();
+    let start = t
+        .fake
+        .calls()
+        .into_iter()
+        .rfind(|c| c.starts_with("start "))
+        .unwrap();
+    // .secrets を読んで消してから動かす。トークンはコマンドに入れない
+    assert!(
+        start.starts_with("start c-banto-manager manager sh -c set -a; . \"$0\"; set +a; rm -f \"$0\"; exec \"$@\" /banto/manager/.secrets env "),
+        "{start}"
+    );
+    assert!(!start.contains("tok-123"));
+    assert_eq!(
+        fs::read_to_string(t.sbox("manager").root().join(".secrets")).unwrap(),
+        "CLAUDE_CODE_OAUTH_TOKEN='tok-123'\n"
+    );
+    for f in ["mcp.json", "settings.json"] {
+        let text = fs::read_to_string(t.sbox("manager").root().join(f)).unwrap();
+        assert!(!text.contains("tok-123"));
+    }
+}
+
+#[test]
+fn start_worker_within_rules_and_deliver() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("README の誤字", "").unwrap();
+    t.send("manager", t.start_req("worker-1", Some(card)));
+    let rep = t.core.tick();
+    assert!(rep.changed);
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("start c-banto-dev worker-1")
+                && c.contains("--dangerously-skip-permissions"))
+    );
+    let settings = fs::read_to_string(t.sbox("worker-1").root().join("settings.json")).unwrap();
+    assert!(settings.contains("\"skipDangerousModePermissionPrompt\": true"));
+    // 最初の指示が worker の inbox に入る
+    assert_eq!(
+        t.inbox_bodies("worker-1"),
+        vec!["README を直して".to_string()]
+    );
+    // カードは作業中・担当 worker-1
+    let ov = t.core.overview().unwrap();
+    let c = ov.cards.iter().find(|c| c.id == card).unwrap();
+    assert_eq!(c.column, Column::Working);
+    assert_eq!(c.assignee.as_deref(), Some("worker-1"));
+    // manager に結果が届く
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("worker-1 を起動しました"))
+    );
+
+    // worker → manager の報告は配られる。worker 同士は配られない
+    t.send(
+        "worker-1",
+        Message::message("worker-1", "manager", "終わった", Some(card)),
+    );
+    t.send(
+        "worker-1",
+        Message::message("worker-1", "worker-2", "やあ", None),
+    );
+    t.core.tick();
+    assert!(t.inbox_bodies("manager").iter().any(|b| b == "終わった"));
+    assert!(
+        t.inbox_bodies("worker-1")
+            .iter()
+            .any(|b| b.contains("規則で許されていません"))
+    );
+}
+
+#[test]
+fn from_is_decided_by_box() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    // worker が manager になりすまして依頼を出しても、送り手は worker-1 として扱われる
+    let mut forged = t.start_req("worker-2", None);
+    forged.from = "manager".into();
+    t.send("worker-1", forged);
+    t.core.tick();
+    assert!(!t.fake.calls().iter().any(|c| c.contains("worker-2")));
+    assert!(
+        t.inbox_bodies("worker-1")
+            .iter()
+            .any(|b| b.contains("依頼を出せません"))
+    );
+}
+
+#[test]
+fn over_limit_goes_to_human_and_approve() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    t.send("manager", t.start_req("worker-2", None)); // 上限 1 を超える
+    let rep = t.core.tick();
+    assert_eq!(rep.alerts.len(), 1);
+    let ov = t.core.overview().unwrap();
+    assert_eq!(ov.approvals.len(), 1);
+    let card = ov.approvals[0].card.unwrap();
+    assert_eq!(
+        ov.cards.iter().find(|c| c.id == card).unwrap().column,
+        Column::WaitingYou
+    );
+    assert!(
+        !t.fake
+            .calls()
+            .iter()
+            .any(|c| c.contains("start c-banto-dev worker-2"))
+    );
+
+    t.core.approve(ov.approvals[0].id).unwrap();
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.contains("start c-banto-dev worker-2"))
+    );
+    assert!(t.core.overview().unwrap().approvals.is_empty());
+}
+
+#[test]
+fn outside_rules_is_not_started_and_reject() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let mut m = t.start_req("worker-1", None);
+    if let Some(Request::StartWorker { workdir, .. }) = &mut m.request {
+        *workdir = "/etc".into();
+    }
+    t.send("manager", m);
+    t.core.tick();
+    let ov = t.core.overview().unwrap();
+    assert_eq!(ov.approvals.len(), 1);
+    t.core
+        .reject(ov.approvals[0].id, "そこは触らせない")
+        .unwrap();
+    assert!(t.inbox_bodies("manager").iter().any(|b| b.contains("却下")));
+    assert!(!t.fake.calls().iter().any(|c| c.contains("worker-1")));
+}
+
+#[test]
+fn manager_cannot_close_card() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("x", "").unwrap();
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::CardUpdate {
+                card,
+                column: Some(Column::Done),
+                assignee: None,
+                note: None,
+            },
+        ),
+    );
+    t.core.tick();
+    let ov = t.core.overview().unwrap();
+    assert_eq!(ov.cards[0].column, Column::Inbox);
+    t.core.move_card(card, Column::Done).unwrap();
+    assert_eq!(t.core.overview().unwrap().cards[0].column, Column::Done);
+}
+
+#[test]
+fn waiting_worker_moves_card_and_alerts() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("x", "").unwrap();
+    t.send("manager", t.start_req("worker-1", Some(card)));
+    t.core.tick();
+    t.set_state("worker-1", State::Working);
+    t.core.tick();
+    t.set_state("worker-1", State::Waiting);
+    let rep = t.core.tick();
+    assert_eq!(rep.alerts.len(), 1);
+    assert_eq!(
+        t.core.overview().unwrap().cards[0].column,
+        Column::WaitingYou
+    );
+    t.set_state("worker-1", State::Working);
+    t.core.tick();
+    assert_eq!(t.core.overview().unwrap().cards[0].column, Column::Working);
+}
+
+#[test]
+fn nudge_only_when_idle_and_limited() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.core.create_card("x", "").unwrap(); // manager の inbox に知らせが入る
+    t.set_state("manager", State::Working);
+    t.core.tick();
+    assert!(t.fake.sent().is_empty(), "作業中には知らせない");
+    for i in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t.set_state("manager", State::Idle);
+        t.core.tick();
+        t.core.tick(); // 入力待ちに戻っていないので二度は知らせない
+        assert_eq!(t.fake.sent().len(), (i + 1).min(MAX_NUDGES as usize));
+    }
+    // 読めば止まる
+    t.sbox("manager").take_inbox().unwrap();
+    t.core.tick();
+}
+
+#[test]
+fn ended_session_is_closed() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    t.set_state("worker-1", State::Ended);
+    t.core.tick();
+    let ov = t.core.overview().unwrap();
+    assert_eq!(ov.sessions.len(), 1);
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("worker-1 が終了しました"))
+    );
+}
+
+#[test]
+fn stop_and_cleanup() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    let cleanup = Message::request(
+        "manager",
+        Request::Cleanup {
+            profile: "banto-dev".into(),
+            workdir: t.workdir.clone(),
+        },
+    );
+    t.send("manager", cleanup.clone());
+    t.core.tick();
+    assert!(
+        !t.fake.calls().iter().any(|c| c == "rm banto-dev"),
+        "動いている間は消さない"
+    );
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::StopWorker {
+                name: "worker-1".into(),
+            },
+        ),
+    );
+    t.core.tick();
+    assert!(t.fake.calls().iter().any(|c| c == "kill worker-1"));
+    t.send(
+        "manager",
+        Message {
+            id: ulid::Ulid::new().to_string(),
+            ..cleanup
+        },
+    );
+    t.core.tick();
+    assert!(t.fake.calls().iter().any(|c| c == "rm banto-dev"));
+}
+
+#[test]
+fn board_snapshot_for_manager() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.core.create_card("README", "").unwrap();
+    let text = fs::read_to_string(t.sbox("manager").board_path()).unwrap();
+    assert!(text.contains("README"));
+}
+
+#[test]
+fn board_lists_allowed_workers() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.core.create_card("README", "").unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(t.sbox("manager").board_path()).unwrap()).unwrap();
+    let a = &v["allowed"];
+    assert_eq!(a["workers"][0]["profile"], "banto-dev");
+    assert_eq!(a["workers"][0]["workdirs"][0], t.workdir.as_str());
+    assert_eq!(a["max_workers"], 1);
+    assert_eq!(a["running_workers"], 0);
+}
+
+#[test]
+fn stale_column_change_from_manager_is_ignored() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("README の誤字", "").unwrap();
+    let update = |col: Column, note: &str| {
+        Message::request(
+            "manager",
+            Request::CardUpdate {
+                card,
+                column: Some(col),
+                assignee: None,
+                note: Some(note.into()),
+            },
+        )
+    };
+    // 起動を依頼してすぐ「手配中」にした。配達係は起動を先に処理し、カードは「作業中」になる
+    t.send("manager", t.start_req("worker-1", Some(card)));
+    t.send("manager", update(Column::Arranging, "起動を依頼中"));
+    t.core.tick();
+    let c = t
+        .core
+        .overview()
+        .unwrap()
+        .cards
+        .into_iter()
+        .find(|c| c.id == card)
+        .unwrap();
+    assert_eq!(c.column, Column::Working, "古い列の変更は反映しない");
+    assert_eq!(
+        c.note.as_deref(),
+        Some("起動を依頼中"),
+        "状況の一言は反映する"
+    );
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("列の変更は反映しませんでした"))
+    );
+    // 動いた後に書いた列の変更は反映する
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    t.send("manager", update(Column::Review, "まとめた"));
+    t.core.tick();
+    let c = t
+        .core
+        .overview()
+        .unwrap()
+        .cards
+        .into_iter()
+        .find(|c| c.id == card)
+        .unwrap();
+    assert_eq!(c.column, Column::Review);
+}
+
+#[test]
+fn no_nudge_until_first_prompt_is_taken() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.set_state("manager", State::Working);
+    t.core.tick();
+    t.set_state("manager", State::Idle);
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick(); // worker-1 を起動し、最初の指示を inbox に置く
+    // SessionStart で入力待ちになっても、起動の引数の指示を処理するまでは知らせない
+    t.set_state("worker-1", State::Idle);
+    t.core.tick();
+    assert!(!t.fake.sent().iter().any(|s| s.starts_with("send worker-1")));
+    // 処理を始めて（作業中）、また入力待ちに戻ったら、未読があれば知らせる
+    t.set_state("worker-1", State::Working);
+    t.core.tick();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    t.set_state("worker-1", State::Idle);
+    t.core.tick();
+    assert!(t.fake.sent().iter().any(|s| s.starts_with("send worker-1")));
+}
+
+#[test]
+fn save_setup_writes_work_types_and_token() {
+    let t = setup("");
+    let other = t._dir.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let other = other.display().to_string();
+    let wt = |name: &str, profile: &str, dirs: Vec<String>, skip: bool| WorkType {
+        name: name.into(),
+        profile: profile.into(),
+        workdirs: dirs,
+        skip_permissions: skip,
+        model: None,
+        memory: None,
+    };
+    t.core
+        .save_setup(SetupInput {
+            work_types: vec![
+                wt(
+                    "開発",
+                    "banto-dev",
+                    vec![t.workdir.clone(), "".into(), t.workdir.clone()],
+                    true,
+                ),
+                wt("資料作成", "banto-docs", vec![other.clone()], false),
+            ],
+            common: None,
+            manager_model: Some(" opus ".into()),
+            token: Some(" tok-9 ".into()),
+        })
+        .unwrap();
+    let v = t.core.setup().unwrap();
+    assert_eq!(
+        v.work_types
+            .into_iter()
+            .map(|w| WorkType { memory: None, ..w })
+            .collect::<Vec<_>>(),
+        vec![
+            wt("開発", "banto-dev", vec![t.workdir.clone()], true),
+            wt("資料作成", "banto-docs", vec![other.clone()], false),
+        ]
+    );
+    assert!(v.token_set);
+    assert_eq!(fs::read_to_string(t.core.paths.token()).unwrap(), "tok-9\n");
+    // 規則のほかの部分は残り、作業種別ごとに起動を許す
+    let r = Rules::load(&t.core.paths.rules()).unwrap();
+    assert_eq!(r.limits.max_workers, 1);
+    assert_eq!(r.routes.len(), 3);
+    assert!(
+        r.check_start("banto-docs", &other, "worker-1", 0, 0)
+            .is_ok()
+    );
+    assert!(
+        r.check_start("banto-docs", &t.workdir, "worker-1", 0, 0)
+            .is_err()
+    );
+    // トークンを空で保存すると、今のまま
+    t.core
+        .save_setup(SetupInput {
+            work_types: vec![],
+            common: None,
+            manager_model: None,
+            token: Some("".into()),
+        })
+        .unwrap();
+    assert_eq!(fs::read_to_string(t.core.paths.token()).unwrap(), "tok-9\n");
+    assert!(t.core.setup().unwrap().work_types.is_empty());
+    // 無いフォルダー・名前の重複・使えないプロファイルは保存しない
+    for bad in [
+        vec![wt("開発", "banto-dev", vec!["/no/such/dir".into()], true)],
+        vec![
+            wt("開発", "banto-dev", vec![other.clone()], true),
+            wt("開発", "banto-dev", vec![other.clone()], true),
+        ],
+        vec![wt("開発", "banto manager", vec![other.clone()], true)],
+        vec![wt("開発", "banto-manager", vec![other.clone()], true)],
+        vec![wt("", "banto-dev", vec![other.clone()], true)],
+        vec![wt("開発", "banto-dev", vec![], true)],
+    ] {
+        assert!(
+            t.core
+                .save_setup(SetupInput {
+                    work_types: bad,
+                    common: None,
+                    manager_model: None,
+                    token: None
+                })
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn manager_workdir_defaults_to_data_dir() {
+    let t = setup("");
+    // 規則ファイルから manager.workdir を消す
+    let text = fs::read_to_string(t.core.paths.rules()).unwrap();
+    let text: String = text
+        .lines()
+        .filter(|l| !l.starts_with("manager:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(t.core.paths.rules(), text).unwrap();
+    t.core.start_manager().unwrap();
+    let m = t
+        .core
+        .overview()
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|s| s.name == "manager")
+        .unwrap();
+    assert_eq!(
+        m.workdir,
+        t.core.paths.manager_workdir().display().to_string()
+    );
+    assert!(t.core.paths.manager_workdir().is_dir());
+}
+
+#[test]
+fn chat_starts_manager_and_delivers_both_ways() {
+    let t = setup("");
+    // manager がいなければ起動してから届ける
+    t.core.chat_send("README を直して", &[]).unwrap();
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("start c-banto-manager manager"))
+    );
+    let inbox = t.sbox("manager").list_inbox().unwrap();
+    assert!(
+        inbox
+            .iter()
+            .any(|(_, m)| m.from == MASTER && m.body.as_deref() == Some("README を直して"))
+    );
+    // manager の返事はチャットに出る（規則の routes に無くても manager からは届く）
+    t.send(
+        "manager",
+        Message::message("manager", MASTER, "承知しました", None),
+    );
+    let rep = t.core.tick();
+    assert!(!rep.alerts.is_empty());
+    let chat = t.core.overview().unwrap().chat;
+    let texts: Vec<(&str, &str)> = chat
+        .iter()
+        .map(|c| (c.from.as_str(), c.text.as_str()))
+        .collect();
+    assert!(texts.contains(&(MASTER, "README を直して")));
+    assert!(texts.contains(&("banto", "manager を起動しました")));
+    assert!(texts.contains(&("manager", "承知しました")));
+    // ワーカーから主人へは、規則で許していなければ届かない
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    t.send(
+        "worker-1",
+        Message::message("worker-1", MASTER, "直接どうも", None),
+    );
+    t.core.tick();
+    assert!(
+        !t.core
+            .overview()
+            .unwrap()
+            .chat
+            .iter()
+            .any(|c| c.text == "直接どうも")
+    );
+}
+
+#[test]
+fn work_type_request_needs_approval() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let docs = t._dir.path().join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    let docs = docs.display().to_string();
+    let req = |name: &str| {
+        Message::request(
+            "manager",
+            Request::AddWorkType {
+                name: name.into(),
+                profile: "banto-docs".into(),
+                workdirs: vec![docs.clone()],
+                skip_permissions: false,
+                reason: Some("資料を作るため".into()),
+                model: None,
+            },
+        )
+    };
+    t.send("manager", req("資料作成"));
+    t.core.tick();
+    // 承認されるまで規則は変わらない
+    let r = Rules::load(&t.core.paths.rules()).unwrap();
+    assert!(r.workers.iter().all(|w| w.profile != "banto-docs"));
+    let ov = t.core.overview().unwrap();
+    let a = ov
+        .approvals
+        .iter()
+        .find(|a| a.card.is_none())
+        .expect("カードの無い承認待ち");
+    assert!(
+        ov.chat
+            .iter()
+            .any(|c| c.text.contains("作業種別「資料作成」の登録を求めています"))
+    );
+    t.core.approve(a.id).unwrap();
+    let r = Rules::load(&t.core.paths.rules()).unwrap();
+    let w = r
+        .workers
+        .iter()
+        .find(|w| w.profile == "banto-docs")
+        .unwrap();
+    assert_eq!(w.name.as_deref(), Some("資料作成"));
+    assert!(!w.skip_permissions);
+    assert!(
+        t._dir
+            .path()
+            .join("koya-profiles/banto-docs/Dockerfile")
+            .exists()
+    );
+    assert!(r.check_start("banto-docs", &docs, "worker-1", 0, 0).is_ok());
+    // 却下すればチャットに残り、規則は変わらない
+    t.send("manager", req("調査"));
+    t.core.tick();
+    let a = t
+        .core
+        .overview()
+        .unwrap()
+        .approvals
+        .into_iter()
+        .find(|a| a.card.is_none())
+        .unwrap();
+    t.core.reject(a.id, "まだ要らない").unwrap();
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .chat
+            .iter()
+            .any(|c| c.text.contains("「調査」の登録を却下しました"))
+    );
+    let r = Rules::load(&t.core.paths.rules()).unwrap();
+    assert!(r.workers.iter().all(|w| w.name.as_deref() != Some("調査")));
+    // 形のおかしい依頼は、承認待ちにもならない
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::AddWorkType {
+                name: "x".into(),
+                profile: "banto-manager".into(),
+                workdirs: vec![docs.clone()],
+                skip_permissions: true,
+                reason: None,
+                model: None,
+            },
+        ),
+    );
+    t.core.tick();
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .approvals
+            .iter()
+            .all(|a| a.card.is_some())
+    );
+}
+
+#[test]
+fn ensure_manager_on_app_start() {
+    let t = setup("");
+    // トークンが無ければ起動しない
+    assert!(!t.core.ensure_manager().unwrap());
+    assert!(!t.fake.calls().iter().any(|c| c.starts_with("start ")));
+    fs::write(t.core.paths.token(), "tok\n").unwrap();
+    // 動いていなければ起動する
+    assert!(t.core.ensure_manager().unwrap());
+    assert_eq!(
+        t.fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("start c-banto-manager manager"))
+            .count(),
+        1
+    );
+    // 動いていれば何もしない
+    assert!(!t.core.ensure_manager().unwrap());
+    assert_eq!(
+        t.fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("start c-banto-manager manager"))
+            .count(),
+        1
+    );
+    // 記録では動いているのに tmux のセッションが無ければ（前回落ちたなど）、起動し直す
+    t.fake.sessions.lock().unwrap().remove("manager");
+    assert!(t.core.ensure_manager().unwrap());
+    assert_eq!(
+        t.fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("start c-banto-manager manager"))
+            .count(),
+        2
+    );
+    let ov = t.core.overview().unwrap();
+    assert_eq!(
+        ov.sessions.iter().filter(|s| s.name == "manager").count(),
+        1
+    );
+}
+
+#[test]
+fn archive_done_cards() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let a = t.core.create_card("a", "").unwrap();
+    let b = t.core.create_card("b", "").unwrap();
+    let c = t.core.create_card("c", "").unwrap();
+    t.core.move_card(a, Column::Done).unwrap();
+    t.core.move_card(b, Column::Done).unwrap();
+    // 1枚だけ
+    assert_eq!(t.core.archive_cards(&[a]).unwrap(), 1);
+    let ids: Vec<i64> = t
+        .core
+        .overview()
+        .unwrap()
+        .cards
+        .iter()
+        .map(|x| x.id)
+        .collect();
+    assert_eq!(ids, vec![b, c]);
+    // 空なら完了の列をすべて（完了でない c は残る）
+    assert_eq!(t.core.archive_cards(&[]).unwrap(), 1);
+    let ids: Vec<i64> = t
+        .core
+        .overview()
+        .unwrap()
+        .cards
+        .iter()
+        .map(|x| x.id)
+        .collect();
+    assert_eq!(ids, vec![c]);
+    assert_eq!(t.core.archived_cards().unwrap().len(), 2);
+    // manager はアーカイブしたカードを動かせない
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::CardUpdate {
+                card: a,
+                column: Some(Column::Working),
+                assignee: None,
+                note: None,
+            },
+        ),
+    );
+    t.core.tick();
+    assert!(
+        t.core
+            .archived_cards()
+            .unwrap()
+            .iter()
+            .any(|x| x.card.id == a && x.card.column == Column::Done)
+    );
+    // 戻すと完了の列に出る
+    t.core.unarchive_card(a).unwrap();
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .cards
+            .iter()
+            .any(|x| x.id == a && x.column == Column::Done)
+    );
+    assert!(t.core.unarchive_card(a).is_err());
+}
+
+#[test]
+fn profile_change_needs_approval() {
+    let t = setup("");
+    let path = t._dir.path().join("koya-profiles/banto-dev/Dockerfile");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        "FROM localhost/koya/claude\nLABEL banto.profile=\"banto-dev\"\n",
+    )
+    .unwrap();
+    t.core.start_manager().unwrap();
+    // manager は今の中身をかんばんの写しで読める
+    let board = fs::read_to_string(t.sbox("manager").board_path()).unwrap();
+    assert!(board.contains("FROM localhost/koya/claude"));
+    let req = |profile: &str, text: &str| {
+        Message::request(
+            "manager",
+            Request::ChangeProfile {
+                profile: profile.into(),
+                dockerfile: text.into(),
+                reason: Some("Python が要る".into()),
+            },
+        )
+    };
+    let new = "FROM localhost/koya/claude\nRUN dnf install -y python3\nLABEL banto.profile=\"banto-dev\"\n";
+    t.send("manager", req("banto-dev", new));
+    t.core.tick();
+    // 承認されるまで書き換わらない。チャットに差分が出る
+    assert!(!fs::read_to_string(&path).unwrap().contains("python3"));
+    let ov = t.core.overview().unwrap();
+    assert!(
+        ov.chat
+            .iter()
+            .any(|c| c.text.contains("+ RUN dnf install -y python3")
+                && c.text.contains("  FROM localhost/koya/claude"))
+    );
+    let a = ov.approvals.iter().find(|a| a.card.is_none()).unwrap();
+    t.core.approve(a.id).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), new);
+    // 却下すれば変わらない
+    t.send(
+        "manager",
+        req("banto-dev", "FROM localhost/koya/claude\nRUN echo x\n"),
+    );
+    t.core.tick();
+    let a = t
+        .core
+        .overview()
+        .unwrap()
+        .approvals
+        .into_iter()
+        .find(|a| a.card.is_none())
+        .unwrap();
+    t.core.reject(a.id, "要らない").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), new);
+    // 形のおかしい依頼は、承認待ちにもならない
+    for (p, text) in [
+        ("banto-manager", new),
+        ("banto-unknown", new),
+        ("banto-dev", "FROM fedora\n"),
+        ("banto-dev", "# x\nRUN true\nFROM localhost/koya/claude\n"),
+        ("banto-dev", new),
+    ] {
+        t.send("manager", req(p, text));
+        t.core.tick();
+        assert!(
+            t.core
+                .overview()
+                .unwrap()
+                .approvals
+                .iter()
+                .all(|a| a.card.is_some()),
+            "{p}"
+        );
+    }
+}
+
+#[test]
+fn line_diff_marks_changes() {
+    let d = super::line_diff("a\nb\nc", "a\nx\nc\nd");
+    assert_eq!(d, "  a\n+ x\n- b\n  c\n+ d");
+}
+
+#[test]
+fn models_for_manager_and_workers() {
+    let t = setup("");
+    // 作業種別の既定のモデルと、manager のモデル
+    let mut r = Rules::load(&t.core.paths.rules()).unwrap();
+    r.workers[0].model = Some("sonnet".into());
+    r.manager.model = Some("opus".into());
+    fs::write(t.core.paths.rules(), r.to_text()).unwrap();
+    t.core.start_manager().unwrap();
+    let start = |name: &str| {
+        t.fake
+            .calls()
+            .into_iter()
+            .rfind(|c| c.starts_with("start c-banto-") && c.contains(&format!(" {name} ")))
+            .unwrap()
+    };
+    assert!(start("manager").contains("--model opus"));
+    // 指定が無ければ作業種別の既定
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    assert!(start("worker-1").contains("--model sonnet"));
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("モデル: sonnet"))
+    );
+    t.core.stop_session("worker-1").unwrap();
+    // 指定すればそれ
+    let mut m = t.start_req("worker-2", None);
+    if let Some(Request::StartWorker { model, .. }) = m.request.as_mut() {
+        *model = Some("haiku".into());
+    }
+    t.send("manager", m);
+    t.core.tick();
+    assert!(start("worker-2").contains("--model haiku"));
+    assert!(!start("worker-2").contains("sonnet"));
+    // 使えない文字のモデルは起動しない
+    t.core.stop_session("worker-2").unwrap();
+    let mut m = t.start_req("worker-3", None);
+    if let Some(Request::StartWorker { model, .. }) = m.request.as_mut() {
+        *model = Some("x; rm -rf /".into());
+    }
+    t.send("manager", m);
+    t.core.tick();
+    assert!(!t.fake.calls().iter().any(|c| c.contains(" worker-3 ")));
+    // manager のモデルを変えると、動いている manager にはその場で /model を送る
+    t.core.set_manager_model(Some("sonnet".into())).unwrap();
+    assert!(
+        t.fake
+            .sent()
+            .iter()
+            .any(|c| c == "send manager /model sonnet")
+    );
+    assert_eq!(
+        Rules::load(&t.core.paths.rules())
+            .unwrap()
+            .manager
+            .model
+            .as_deref(),
+        Some("sonnet")
+    );
+    assert!(t.core.set_manager_model(Some("a b".into())).is_err());
+}
+
+#[test]
+fn extra_dirs_shared_in_chat() {
+    let t = setup("");
+    let b = t._dir.path().join("b");
+    let c = t._dir.path().join("c");
+    fs::create_dir_all(&b).unwrap();
+    fs::create_dir_all(&c).unwrap();
+    let (b, c) = (b.display().to_string(), c.display().to_string());
+    // データディレクトリに重なるフォルダーは見せられない
+    let data = t.core.paths.data.display().to_string();
+    assert!(t.core.chat_send("見て", &[data]).is_err());
+    assert!(t.core.chat_send("見て", &["/no/such".into()]).is_err());
+    // チャットで B を見せる
+    t.core
+        .chat_send("A を直して。B も参考に", std::slice::from_ref(&b))
+        .unwrap();
+    let to_manager = t.inbox_bodies("manager");
+    assert!(
+        to_manager
+            .iter()
+            .any(|x| x.contains("extra_dirs") && x.contains(&b))
+    );
+    let chat = t.core.overview().unwrap().chat;
+    assert!(chat.iter().any(|x| x.from == MASTER
+        && x.text.contains("見せるフォルダー")
+        && !x.text.contains("extra_dirs")));
+    let board = fs::read_to_string(t.sbox("manager").board_path()).unwrap();
+    assert!(board.contains("shared_dirs"));
+    // manager が B を付けて起動を頼むと、専用のコンテナで、A は読み書き、B は読むだけ
+    let with = |name: &str, dirs: Vec<String>| {
+        let mut m = t.start_req(name, None);
+        if let Some(Request::StartWorker { extra_dirs, .. }) = m.request.as_mut() {
+            *extra_dirs = dirs;
+        }
+        m
+    };
+    t.send("manager", with("worker-1", vec![b.clone()]));
+    t.core.tick();
+    let calls = t.fake.calls();
+    let mounts = calls
+        .iter()
+        .find(|x| x.starts_with("mounts banto-dev"))
+        .expect("専用のコンテナ");
+    assert!(mounts.contains(&format!("{}>{}", t.workdir, t.workdir)));
+    assert!(mounts.contains(&format!("{b}>{b}:ro")));
+    assert!(mounts.contains(" at ") && mounts.contains("spaces"));
+    assert!(
+        calls
+            .iter()
+            .any(|x| x == &format!("cwd worker-1 {}", t.workdir))
+    );
+    assert!(calls.iter().any(
+        |x| x.starts_with("exec c-banto-dev /banto-bin/banto-mailbox prepare ")
+            && x.ends_with(&t.workdir)
+    ));
+    // ワーカーへの最初の指示に、見られるフォルダーが書き足される
+    assert!(
+        t.inbox_bodies("worker-1")
+            .iter()
+            .any(|x| x.contains(&b) && x.contains("読むだけ"))
+    );
+    // 止めると専用のコンテナとフォルダーを片付ける
+    let space = t
+        .core
+        .inner
+        .lock()
+        .unwrap()
+        .0
+        .session("worker-1")
+        .unwrap()
+        .unwrap()
+        .space
+        .unwrap();
+    assert!(Path::new(&space).is_dir());
+    t.core.stop_session("worker-1").unwrap();
+    assert!(t.fake.calls().iter().any(|x| x == "rm banto-dev"));
+    assert!(!Path::new(&space).exists());
+    // チャットで見せていない C は、主人の判断に回る
+    t.send("manager", with("worker-2", vec![c.clone()]));
+    t.core.tick();
+    let ov = t.core.overview().unwrap();
+    assert!(
+        ov.approvals
+            .iter()
+            .any(|a| a.reason.contains("主人がチャットで見せたものではない"))
+    );
+    assert!(!t.fake.calls().iter().any(|x| x.contains(" worker-2 ")));
+}
+
+#[test]
+fn common_instructions_and_self_improving_memory() {
+    let t = setup("");
+    // 作業種別に名前を付け、共通の指示と覚え書きを置く
+    let mut r = Rules::load(&t.core.paths.rules()).unwrap();
+    r.workers[0].name = Some("開発".into());
+    fs::write(t.core.paths.rules(), r.to_text()).unwrap();
+    fs::write(t.core.paths.common(), "日本語で答える").unwrap();
+    fs::create_dir_all(t.core.paths.memory_dir()).unwrap();
+    fs::write(t.core.paths.memory("開発"), "- テストは make test\n").unwrap();
+    t.core.start_manager().unwrap();
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    // ワーカーには、共通の指示と覚え書きを、追加の指示として渡す
+    let start = t
+        .fake
+        .calls()
+        .into_iter()
+        .rfind(|c| c.contains(" worker-1 "))
+        .unwrap();
+    assert!(start.contains("--append-system-prompt-file /banto/worker-1/prompt.md"));
+    let prompt = fs::read_to_string(t.sbox("worker-1").root().join("prompt.md")).unwrap();
+    assert!(prompt.contains("日本語で答える"));
+    assert!(prompt.contains("- テストは make test"));
+    assert!(prompt.contains("作業種別「開発」"));
+    assert!(prompt.contains("/banto/worker-1/memory.md"));
+    // ワーカーが覚え書きを書き足して終わると、取り込み、前の版を残し、チャットに差分を出す
+    fs::write(
+        t.sbox("worker-1").root().join("memory.md"),
+        "- テストは make test\n- lint は make lint\n",
+    )
+    .unwrap();
+    t.core.stop_session("worker-1").unwrap();
+    assert_eq!(
+        fs::read_to_string(t.core.paths.memory("開発")).unwrap(),
+        "- テストは make test\n- lint は make lint\n"
+    );
+    assert_eq!(
+        fs::read_dir(t.core.paths.memory_dir().join("history"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .chat
+            .iter()
+            .any(|c| c.text.contains("覚え書きを更新しました")
+                && c.text.contains("+ - lint は make lint"))
+    );
+    // 同じ種別の2人が同時に書き足したら、後の人は足した行だけを後ろに足す
+    t.send("manager", t.start_req("worker-2", None));
+    t.core.tick();
+    t.core.stop_session("worker-2").unwrap(); // 何も変えなければ取り込まない
+    assert_eq!(
+        fs::read_dir(t.core.paths.memory_dir().join("history"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let mut r = Rules::load(&t.core.paths.rules()).unwrap();
+    r.limits.max_workers = 2;
+    fs::write(t.core.paths.rules(), r.to_text()).unwrap();
+    t.send("manager", t.start_req("worker-3", None));
+    t.send("manager", t.start_req("worker-4", None));
+    t.core.tick();
+    let base = "- テストは make test\n- lint は make lint\n";
+    fs::write(
+        t.sbox("worker-3").root().join("memory.md"),
+        format!("{base}- A の手順\n"),
+    )
+    .unwrap();
+    fs::write(
+        t.sbox("worker-4").root().join("memory.md"),
+        format!("{base}- B の手順\n"),
+    )
+    .unwrap();
+    t.core.stop_session("worker-3").unwrap();
+    t.core.stop_session("worker-4").unwrap();
+    let m = fs::read_to_string(t.core.paths.memory("開発")).unwrap();
+    assert!(m.contains("- A の手順") && m.contains("- B の手順"), "{m}");
+    // 大きすぎる覚え書きは取り込まない
+    t.send("manager", t.start_req("worker-5", None));
+    t.core.tick();
+    fs::write(
+        t.sbox("worker-5").root().join("memory.md"),
+        "x".repeat(40 * 1024),
+    )
+    .unwrap();
+    t.core.stop_session("worker-5").unwrap();
+    assert_eq!(fs::read_to_string(t.core.paths.memory("開発")).unwrap(), m);
+    // 設定から読める・直せる
+    let v = t.core.setup().unwrap();
+    assert_eq!(v.common, "日本語で答える");
+    assert_eq!(v.work_types[0].memory.as_deref(), Some(m.as_str()));
+}

@@ -1,0 +1,15 @@
+[package]
+name = "banto-mailbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "banto の受け取り箱 MCP（stdio）と、status を書く hook の処理"
+
+[dependencies]
+banto-core = { path = "../banto-core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

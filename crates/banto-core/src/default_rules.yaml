@@ -1,0 +1,28 @@
+# banto の規則ファイル。人だけが書き換える。どのコンテナにも渡さない。
+
+# 見回りの間隔（分）。manager が入力待ちのときだけ「新着と各ワーカーの状況を確認して」と入れる。0 で止める。
+patrol_minutes: 15
+
+# 配ってよい宛先（送り手 → 宛先）。* は任意の文字列。banto は管理アプリ（依頼の宛先）。
+routes:
+  - { from: manager, to: "worker-*" }
+  - { from: "worker-*", to: manager }
+  - { from: manager, to: banto }
+
+limits:
+  max_workers: 4          # 同時に動かすワーカーの上限
+  max_starts_per_day: 30  # 1日に起動してよい回数
+
+# manager。workdir は読み取りだけで渡す。未設定なら、データディレクトリの manager-workdir を使う。
+manager:
+  profile: banto-manager
+  # workdir: D:\workspace\git\example
+
+# 作業種別。manager の依頼で起動してよいワーカー（名前・プロファイル・作業ディレクトリの組み合わせ）。
+# 管理アプリの「設定」で編集できる。
+workers: []
+#  - name: 開発
+#    profile: banto-dev
+#    workdirs:
+#      - D:\workspace\git\example
+#    skip_permissions: true

@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Claude Code 複数セッション構成図（koya 版）</title>
+<style>
+  body { font-family: "Hiragino Sans", "Noto Sans JP", "Yu Gothic", sans-serif; color: #1f2328; background: #fff; max-width: 1100px; margin: 32px auto; padding: 0 24px; line-height: 1.7; }
+  h1 { font-size: 1.5rem; border-bottom: 2px solid #1f2328; padding-bottom: 6px; }
+  h2 { font-size: 1.15rem; margin-top: 2em; border-left: 4px solid #0969da; padding-left: 8px; }
+  svg text { font-family: inherit; }
+  .note { color: #57606a; font-size: .9rem; }
+  .lead { background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 8px; padding: 10px 16px; }
+  table { border-collapse: collapse; font-size: .93rem; margin: 8px 0; }
+  th, td { border: 1px solid #d0d7de; padding: 4px 10px; text-align: left; vertical-align: top; }
+  th { background: #f6f8fa; }
+  code { background: #f6f8fa; padding: 0 4px; border-radius: 4px; font-size: .9em; }
+</style>
+</head>
+<body>
+
+<h1>Claude Code 複数セッション構成図（koya 版）</h1>
+
+<div class="lead">
+  <p><strong>結論:</strong> 各 Claude Code のセッションを、作業の種類ごとに別々の koya のコンテナで動かす。各コンテナに渡すのは、そのセッションが見てよいディレクトリだけにする。ワーカーが暴走しても、壊せるのは渡した範囲までになる。</p>
+  <p><strong>役割分担:</strong> manager は「判断して手配する番頭」で、ワーカーの起動・停止を自分で決めて依頼する。管理アプリは「規則を守らせる金庫番」で、依頼を規則と照らし合わせ、範囲内なら実行する。あなたは「規則を決め、例外だけ判断する主人」になる。</p>
+  <p><strong>作業の管理:</strong> 管理アプリのかんばんで、作業を1枚ずつのカードとして管理する。カードは manager の依頼と、ワーカーの状態の変化で動く。あなたの判断が要るものは、すべて「あなた待ち」の列に集まる。</p>
+  <p>セッション同士は直接やり取りしない。各セッションは自分の「受け取り箱」に書くだけで、管理アプリが宛先へ配る。</p>
+</div>
+
+<h2>用語</h2>
+<table>
+  <tr><th>用語</th><th>意味</th></tr>
+  <tr><td>koya</td><td>カレントディレクトリだけをマウントした隔離コンテナを、コマンド1つで起動するツール。<code>-v</code> で追加のマウント、<code>--ro</code> で読み取り専用にできる</td></tr>
+  <tr><td>プロファイル</td><td>koya のコンテナの種類（イメージ）。永続ホーム（コンテナを作り直しても残る <code>~/.claude</code> など）はプロファイルごとに分かれる。ここでは作業の種類ごとに1つ用意する</td></tr>
+  <tr><td>セッション</td><td>koya がコンテナの中の tmux（端末を切っても動き続けさせる仕組み）で動かすプロセス。ここでは Claude Code 1つ＝セッション1つ</td></tr>
+  <tr><td>受け取り箱</td><td>ホストに置く、セッションごとのディレクトリ。中に <code>inbox</code>（届いたもの）、<code>outbox</code>（出すもの）、<code>status</code>（承認待ち・完了などの状態）を持つ</td></tr>
+  <tr><td>受け取り箱 MCP</td><td>各コンテナに入れる小さな MCP サーバー（Claude Code に道具を足す仕組み）。「送る」は自分の outbox に書くだけ、「受け取る」は自分の inbox を読むだけ</td></tr>
+  <tr><td>メッセージ</td><td>セッションからセッションへの連絡（指示・報告など）。outbox に宛先を書いて置く</td></tr>
+  <tr><td>依頼</td><td>manager から管理アプリへの頼みごと（ワーカーの起動・停止・片付け、カードの起票・更新）。outbox に宛先「管理アプリ」で置く</td></tr>
+  <tr><td>かんばん・カード</td><td>管理アプリが表示する作業のボード。1枚のカードが1つの作業で、状態ごとの列（受付・手配中・作業中・あなた待ち・確認・完了）を移っていく。ボードのデータは管理アプリがホストに持つ</td></tr>
+  <tr><td>配達係</td><td>管理アプリの一部。outbox を見張り、規則ファイルに照らして、メッセージは宛先の inbox へ配り、依頼はセッション起動・停止やかんばんへ回す</td></tr>
+  <tr><td>規則ファイル</td><td>配ってよい宛先と、manager の依頼で実行してよいことを書いたホストのファイル。あなただけが書き換える。どのコンテナにも渡さない</td></tr>
+  <tr><td>見回り</td><td>管理アプリが決まった間隔で manager の inbox に入れる「新着と各ワーカーの状況を確認して」というメッセージ。manager が自分から動き出すきっかけになる</td></tr>
+</table>
+
+<h2>構成図</h2>
+<p class="note">図の中の丸数字（①〜⑨）の意味は図のすぐ下の表にまとめた。赤い矢印はメッセージと依頼の流れ、灰色の矢印はそれ以外、点線の矢印は読み取りだけを表す。</p>
+
+<svg viewBox="0 0 1060 790" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="koya 版の構成図">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#57606a"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+  </defs>
+
+  <!-- Host PC -->
+  <rect x="10" y="10" width="820" height="770" rx="12" fill="#f6f8fa" stroke="#8c959f"/>
+  <text x="26" y="36" font-size="16" font-weight="bold">ホスト PC</text>
+
+  <!-- Management app -->
+  <rect x="50" y="48" width="760" height="140" rx="10" fill="#fbefff" stroke="#8250df" stroke-width="1.5"/>
+  <text x="66" y="72" font-size="14.5" font-weight="bold">管理アプリ（金庫番）</text>
+  <text x="222" y="72" font-size="11.5" fill="#57606a">AI ではない。規則どおりに動く。koya とコンテナのランタイムを裏で呼ぶ</text>
+
+  <rect x="62" y="84" width="176" height="94" rx="6" fill="#fff" stroke="#8250df"/>
+  <text x="150" y="104" font-size="12.5" text-anchor="middle" font-weight="bold">セッション起動・停止</text>
+  <text x="150" y="122" font-size="10.5" text-anchor="middle" fill="#57606a">manager の依頼か</text>
+  <text x="150" y="137" font-size="10.5" text-anchor="middle" fill="#57606a">あなたの操作で</text>
+  <text x="150" y="152" font-size="10.5" text-anchor="middle" fill="#57606a">koya run / stop / rm</text>
+  <text x="150" y="167" font-size="10.5" text-anchor="middle" fill="#57606a">見てよい範囲だけ渡す</text>
+
+  <rect x="248" y="84" width="176" height="94" rx="6" fill="#fff" stroke="#8250df"/>
+  <text x="336" y="104" font-size="12.5" text-anchor="middle" font-weight="bold">かんばん・通知</text>
+  <text x="336" y="122" font-size="10.5" text-anchor="middle" fill="#57606a">作業をカードで管理する</text>
+  <text x="336" y="137" font-size="10.5" text-anchor="middle" fill="#57606a">status でカードを自動で動かす</text>
+  <text x="336" y="152" font-size="10.5" text-anchor="middle" fill="#57606a">あなた待ちを通知し、</text>
+  <text x="336" y="167" font-size="10.5" text-anchor="middle" fill="#57606a">manager にも知らせる</text>
+
+  <rect x="434" y="84" width="176" height="94" rx="6" fill="#fff" stroke="#8250df"/>
+  <text x="522" y="104" font-size="12.5" text-anchor="middle" font-weight="bold">ターミナル画面</text>
+  <text x="522" y="122" font-size="10.5" text-anchor="middle" fill="#57606a">koya attach</text>
+  <text x="522" y="137" font-size="10.5" text-anchor="middle" fill="#57606a">&lt;プロファイル&gt; &lt;名前&gt;</text>
+  <text x="522" y="152" font-size="10.5" text-anchor="middle" fill="#57606a">ふだんは manager と話す</text>
+  <text x="522" y="167" font-size="10.5" text-anchor="middle" fill="#57606a">承認ダイアログにも答える</text>
+
+  <rect x="620" y="84" width="178" height="94" rx="6" fill="#fff" stroke="#cf222e"/>
+  <text x="709" y="104" font-size="12.5" text-anchor="middle" font-weight="bold">配達係</text>
+  <text x="709" y="122" font-size="10.5" text-anchor="middle" fill="#57606a">outbox を規則で確かめる</text>
+  <text x="709" y="137" font-size="10.5" text-anchor="middle" fill="#57606a">メッセージ → 宛先の inbox</text>
+  <text x="709" y="152" font-size="10.5" text-anchor="middle" fill="#57606a">依頼 → 起動・停止・カードへ</text>
+  <text x="709" y="167" font-size="10.5" text-anchor="middle" fill="#57606a">定期的に見回りを入れる</text>
+
+  <!-- Mailbox -->
+  <rect x="45" y="214" width="765" height="104" rx="8" fill="#fff5f5" stroke="#cf222e" stroke-dasharray="6 4"/>
+  <text x="58" y="234" font-size="13" font-weight="bold" fill="#cf222e">受け取り箱（ホストのディレクトリ mailbox/）</text>
+  <text x="380" y="234" font-size="11" fill="#57606a">各コンテナには自分の分だけを -v でマウントする</text>
+
+  <rect x="50" y="244" width="150" height="64" rx="6" fill="#fff" stroke="#cf222e"/>
+  <text x="125" y="266" font-size="12" text-anchor="middle" font-weight="bold">mailbox/manager/</text>
+  <text x="125" y="286" font-size="10.5" text-anchor="middle" fill="#57606a">inbox・outbox・status</text>
+
+  <rect x="215" y="244" width="270" height="64" rx="6" fill="#fff" stroke="#cf222e"/>
+  <text x="350" y="266" font-size="12" text-anchor="middle" font-weight="bold">mailbox/dev/</text>
+  <text x="350" y="286" font-size="10.5" text-anchor="middle" fill="#57606a">worker-1/・worker-2/ …（それぞれ inbox・outbox・status）</text>
+
+  <rect x="500" y="244" width="145" height="64" rx="6" fill="#fff" stroke="#cf222e"/>
+  <text x="572" y="266" font-size="12" text-anchor="middle" font-weight="bold">mailbox/collector-mail/</text>
+  <text x="572" y="286" font-size="10.5" text-anchor="middle" fill="#57606a">inbox・outbox・status</text>
+
+  <rect x="660" y="244" width="140" height="64" rx="6" fill="#fff" stroke="#cf222e"/>
+  <text x="730" y="266" font-size="11.5" text-anchor="middle" font-weight="bold">mailbox/collector-teams/</text>
+  <text x="730" y="286" font-size="10.5" text-anchor="middle" fill="#57606a">inbox・outbox・status</text>
+
+  <!-- Containers -->
+  <!-- manager -->
+  <rect x="50" y="360" width="150" height="200" rx="10" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+  <text x="125" y="382" font-size="14" text-anchor="middle" font-weight="bold">manager（番頭）</text>
+  <text x="125" y="400" font-size="10.5" text-anchor="middle" fill="#57606a">プロファイル: manager</text>
+  <rect x="62" y="410" width="126" height="98" rx="6" fill="#fff" stroke="#0969da"/>
+  <text x="125" y="430" font-size="11.5" text-anchor="middle" font-weight="bold">Claude Code</text>
+  <text x="125" y="447" font-size="10" text-anchor="middle">判断・手配・報告</text>
+  <text x="125" y="464" font-size="10" text-anchor="middle" fill="#57606a">起動・停止・カードの</text>
+  <text x="125" y="479" font-size="10" text-anchor="middle" fill="#57606a">更新を決めて依頼する</text>
+  <text x="125" y="497" font-size="10" text-anchor="middle" fill="#57606a">＋受け取り箱 MCP</text>
+  <text x="125" y="528" font-size="10" text-anchor="middle" fill="#57606a">作業ディレクトリは</text>
+  <text x="125" y="544" font-size="10" text-anchor="middle" fill="#57606a">読み取りだけ</text>
+
+  <!-- dev container -->
+  <rect x="215" y="360" width="270" height="200" rx="10" fill="#dafbe1" stroke="#1a7f37" stroke-width="1.5"/>
+  <text x="350" y="382" font-size="14" text-anchor="middle" font-weight="bold">worker 用コンテナ</text>
+  <text x="350" y="400" font-size="10.5" text-anchor="middle" fill="#57606a">プロファイル: dev（作業の種類ごとに用意）</text>
+  <rect x="227" y="410" width="118" height="82" rx="6" fill="#fff" stroke="#1a7f37"/>
+  <text x="286" y="430" font-size="11.5" text-anchor="middle" font-weight="bold">worker-1</text>
+  <text x="286" y="447" font-size="10.5" text-anchor="middle">Claude Code</text>
+  <text x="286" y="464" font-size="10" text-anchor="middle" fill="#57606a">作業役</text>
+  <text x="286" y="481" font-size="10" text-anchor="middle" fill="#57606a">＋受け取り箱 MCP</text>
+  <rect x="355" y="410" width="118" height="82" rx="6" fill="#fff" stroke="#1a7f37"/>
+  <text x="414" y="430" font-size="11.5" text-anchor="middle" font-weight="bold">worker-2 …</text>
+  <text x="414" y="447" font-size="10.5" text-anchor="middle">Claude Code</text>
+  <text x="414" y="464" font-size="10" text-anchor="middle" fill="#57606a">作業役</text>
+  <text x="414" y="481" font-size="10" text-anchor="middle" fill="#57606a">＋受け取り箱 MCP</text>
+  <text x="350" y="514" font-size="10" text-anchor="middle" fill="#57606a">manager の依頼で増えたり減ったりする</text>
+  <text x="350" y="530" font-size="10" text-anchor="middle" fill="#57606a">同じプロファイル・同じディレクトリなので</text>
+  <text x="350" y="546" font-size="10" text-anchor="middle" fill="#57606a">1つのコンテナに tmux セッションを並べる</text>
+
+  <!-- collector-mail -->
+  <rect x="500" y="360" width="145" height="200" rx="10" fill="#fff8c5" stroke="#9a6700" stroke-width="1.5"/>
+  <text x="572" y="382" font-size="13" text-anchor="middle" font-weight="bold">collector-mail</text>
+  <text x="572" y="400" font-size="10" text-anchor="middle" fill="#57606a">プロファイル: collector-mail</text>
+  <rect x="512" y="410" width="121" height="82" rx="6" fill="#fff" stroke="#9a6700"/>
+  <text x="572" y="430" font-size="11.5" text-anchor="middle" font-weight="bold">Claude Code</text>
+  <text x="572" y="447" font-size="10.5" text-anchor="middle">メール収集役</text>
+  <text x="572" y="464" font-size="10" text-anchor="middle" fill="#57606a">メール用 MCP</text>
+  <text x="572" y="481" font-size="10" text-anchor="middle" fill="#57606a">＋受け取り箱 MCP</text>
+  <text x="572" y="514" font-size="10" text-anchor="middle" fill="#57606a">読み取りだけ許可</text>
+  <text x="572" y="530" font-size="10" text-anchor="middle" fill="#57606a">送信は禁止</text>
+
+  <!-- collector-teams -->
+  <rect x="660" y="360" width="140" height="200" rx="10" fill="#fff8c5" stroke="#9a6700" stroke-width="1.5"/>
+  <text x="730" y="382" font-size="13" text-anchor="middle" font-weight="bold">collector-teams</text>
+  <text x="730" y="400" font-size="10" text-anchor="middle" fill="#57606a">プロファイル: collector-teams</text>
+  <rect x="672" y="410" width="116" height="82" rx="6" fill="#fff" stroke="#9a6700"/>
+  <text x="730" y="430" font-size="11.5" text-anchor="middle" font-weight="bold">Claude Code</text>
+  <text x="730" y="447" font-size="10.5" text-anchor="middle">Teams 収集役</text>
+  <text x="730" y="464" font-size="10" text-anchor="middle" fill="#57606a">Teams 用 MCP</text>
+  <text x="730" y="481" font-size="10" text-anchor="middle" fill="#57606a">＋受け取り箱 MCP</text>
+  <text x="730" y="514" font-size="10" text-anchor="middle" fill="#57606a">読み取りだけ許可</text>
+
+  <!-- Bottom: host directories -->
+  <rect x="50" y="610" width="435" height="150" rx="8" fill="#fff" stroke="#8c959f" stroke-dasharray="6 4"/>
+  <text x="267" y="634" font-size="13" text-anchor="middle" font-weight="bold">作業ディレクトリ（ホスト）</text>
+  <text x="267" y="656" font-size="11" text-anchor="middle" fill="#57606a">worktree のブランチが並ぶディレクトリを丸ごと</text>
+  <text x="267" y="674" font-size="11" text-anchor="middle" fill="#57606a">例: banto/ の下に main/・feature-x/ …</text>
+  <text x="267" y="700" font-size="11" text-anchor="middle" fill="#57606a">worker 用コンテナ: カレントディレクトリとして読み書き</text>
+  <text x="267" y="718" font-size="11" text-anchor="middle" fill="#57606a">manager: 読み取りだけ（--ro）</text>
+  <text x="267" y="742" font-size="10.5" text-anchor="middle" fill="#57606a">これより外のディレクトリはコンテナから見えない</text>
+
+  <rect x="500" y="610" width="145" height="150" rx="8" fill="#fff" stroke="#8c959f" stroke-dasharray="6 4"/>
+  <text x="572" y="634" font-size="12" text-anchor="middle" font-weight="bold">koya の永続ホーム</text>
+  <text x="572" y="656" font-size="10.5" text-anchor="middle" fill="#57606a">プロファイルごとに別</text>
+  <text x="572" y="674" font-size="10.5" text-anchor="middle" fill="#57606a">~/.claude（ログイン</text>
+  <text x="572" y="690" font-size="10.5" text-anchor="middle" fill="#57606a">情報・設定・会話）など</text>
+  <text x="572" y="716" font-size="10.5" text-anchor="middle" fill="#57606a">ほかのプロファイルの</text>
+  <text x="572" y="732" font-size="10.5" text-anchor="middle" fill="#57606a">~/.claude は見えない</text>
+
+  <rect x="660" y="610" width="140" height="150" rx="8" fill="#fff" stroke="#8250df" stroke-width="1.5"/>
+  <text x="730" y="634" font-size="12" text-anchor="middle" font-weight="bold">規則ファイル</text>
+  <text x="730" y="656" font-size="10.5" text-anchor="middle" fill="#57606a">配ってよい宛先</text>
+  <text x="730" y="672" font-size="10.5" text-anchor="middle" fill="#57606a">起動してよい組み合わせ</text>
+  <text x="730" y="688" font-size="10.5" text-anchor="middle" fill="#57606a">同時に動かす数の上限</text>
+  <text x="730" y="704" font-size="10.5" text-anchor="middle" fill="#57606a">1日の起動回数の上限</text>
+  <text x="730" y="728" font-size="10.5" text-anchor="middle" fill="#57606a">あなただけが書き換える</text>
+  <text x="730" y="744" font-size="10.5" text-anchor="middle" fill="#57606a">どのコンテナにも渡さない</text>
+
+  <!-- External -->
+  <rect x="850" y="48" width="190" height="110" rx="10" fill="#fff" stroke="#1f2328" stroke-width="1.5"/>
+  <text x="945" y="76" font-size="14" text-anchor="middle" font-weight="bold">あなた（主人）</text>
+  <text x="945" y="98" font-size="10.5" text-anchor="middle" fill="#57606a">かんばんで頼みごとをする</text>
+  <text x="945" y="115" font-size="10.5" text-anchor="middle" fill="#57606a">「あなた待ち」に答える</text>
+  <text x="945" y="132" font-size="10.5" text-anchor="middle" fill="#57606a">結果を確認して閉じる</text>
+  <text x="945" y="148" font-size="10.5" text-anchor="middle" fill="#57606a">規則を決める</text>
+
+  <rect x="850" y="214" width="190" height="90" rx="10" fill="#fff1e5" stroke="#bc4c00"/>
+  <text x="945" y="242" font-size="14" text-anchor="middle" font-weight="bold">モデルの API</text>
+  <text x="945" y="264" font-size="12" text-anchor="middle">Anthropic API</text>
+  <text x="945" y="284" font-size="12" text-anchor="middle">または Bedrock</text>
+
+  <rect x="850" y="400" width="190" height="80" rx="10" fill="#fff1e5" stroke="#bc4c00"/>
+  <text x="945" y="428" font-size="14" text-anchor="middle" font-weight="bold">Teams</text>
+  <text x="945" y="450" font-size="11" text-anchor="middle" fill="#57606a">Microsoft 365</text>
+  <text x="945" y="467" font-size="10.5" text-anchor="middle" fill="#57606a">外向き HTTPS</text>
+
+  <rect x="850" y="545" width="190" height="80" rx="10" fill="#fff1e5" stroke="#bc4c00"/>
+  <text x="945" y="573" font-size="14" text-anchor="middle" font-weight="bold">メール（Outlook）</text>
+  <text x="945" y="595" font-size="11" text-anchor="middle" fill="#57606a">Microsoft 365</text>
+  <text x="945" y="612" font-size="10.5" text-anchor="middle" fill="#57606a">外向き HTTPS</text>
+
+  <!-- ⑨ you <-> app -->
+  <line x1="848" y1="110" x2="812" y2="110" stroke="#57606a" stroke-width="1.8" marker-end="url(#a)" marker-start="url(#a)"/>
+  <text x="822" y="102" font-size="13" font-weight="bold">⑨</text>
+
+  <!-- ⑥ app -> containers (koya run / stop / attach) -->
+  <path d="M62,130 L30,130 L30,440 L48,440" fill="none" stroke="#57606a" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="36" y="344" font-size="13" font-weight="bold">⑥</text>
+
+  <!-- ③⑧ 配達係 <-> mailbox -->
+  <line x1="709" y1="180" x2="709" y2="212" stroke="#cf222e" stroke-width="2.2" marker-end="url(#r)" marker-start="url(#r)"/>
+  <text x="718" y="204" font-size="13" font-weight="bold" fill="#cf222e">③⑧</text>
+  <!-- ⑦ 状態一覧 <- mailbox (status), -> manager inbox -->
+  <line x1="336" y1="180" x2="336" y2="212" stroke="#57606a" stroke-width="1.8" marker-end="url(#a)" marker-start="url(#a)"/>
+  <text x="345" y="204" font-size="13" font-weight="bold">⑦</text>
+
+  <!-- ②④⑦ containers <-> own mailbox -->
+  <line x1="125" y1="310" x2="125" y2="358" stroke="#cf222e" stroke-width="2.2" marker-end="url(#r)" marker-start="url(#r)"/>
+  <line x1="350" y1="310" x2="350" y2="358" stroke="#cf222e" stroke-width="2.2" marker-end="url(#r)" marker-start="url(#r)"/>
+  <line x1="572" y1="310" x2="572" y2="358" stroke="#cf222e" stroke-width="2.2" marker-end="url(#r)" marker-start="url(#r)"/>
+  <line x1="730" y1="310" x2="730" y2="358" stroke="#cf222e" stroke-width="2.2" marker-end="url(#r)" marker-start="url(#r)"/>
+  <text x="134" y="340" font-size="12" fill="#cf222e">②④⑦</text>
+  <text x="359" y="340" font-size="12" fill="#cf222e">②④⑦</text>
+  <text x="581" y="340" font-size="12" fill="#cf222e">②④⑦</text>
+  <text x="739" y="340" font-size="12" fill="#cf222e">②④⑦</text>
+
+  <!-- ⑤ workers -> work dir, manager read-only -->
+  <line x1="350" y1="560" x2="350" y2="608" stroke="#57606a" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="358" y="590" font-size="13" font-weight="bold">⑤</text>
+  <line x1="125" y1="608" x2="125" y2="562" stroke="#57606a" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#a)"/>
+  <text x="133" y="590" font-size="10.5" fill="#57606a">読み取りだけ</text>
+
+  <!-- all containers -> model API -->
+  <path d="M800,372 L828,372 L828,260 L848,260" fill="none" stroke="#57606a" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="836" y="352" font-size="10" fill="#57606a" transform="rotate(-90 836 352)">全コンテナから</text>
+
+  <!-- ① collectors -> Teams / mail -->
+  <line x1="800" y1="440" x2="848" y2="440" stroke="#57606a" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="812" y="432" font-size="13" font-weight="bold">①</text>
+  <path d="M572,560 L572,585 L840,585 L848,585" fill="none" stroke="#57606a" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="812" y="578" font-size="13" font-weight="bold">①</text>
+</svg>
+
+<table>
+  <tr><th>番号</th><th>矢印の意味</th></tr>
+  <tr><td>①</td><td>collector-mail と collector-teams が、それぞれメールと Teams の情報を取りに行く（読み取りだけ）</td></tr>
+  <tr><td>②</td><td>各セッションが、受け取り箱 MCP で自分の outbox に書く。中身はメッセージ（宛先はセッション）か、manager だけが出せる依頼（宛先は管理アプリ）</td></tr>
+  <tr><td>③</td><td>配達係が outbox を読み、規則ファイルに照らす。メッセージは宛先の inbox に移し、宛先が入力待ちならその tmux セッションに「受け取り箱を確認して」と打ち込んで知らせる。起動・停止の依頼は⑥へ、カードの依頼はかんばんへ回す。規則の範囲外なら実行せず、カードを「あなた待ち」に置いて可否を聞く</td></tr>
+  <tr><td>④</td><td>宛先のセッションが、受け取り箱 MCP で自分の inbox を読む</td></tr>
+  <tr><td>⑤</td><td>worker が作業ディレクトリで作業する</td></tr>
+  <tr><td>⑥</td><td>管理アプリが、manager の依頼かあなたの操作で、<code>koya run</code>（起動）・<code>koya stop</code> / <code>koya rm</code>（停止・片付け）を実行する。あなたは <code>koya attach</code> で画面を開いて話しかけたり承認したりする</td></tr>
+  <tr><td>⑦</td><td>各セッションの hook（Claude Code の決まった時点で動くコマンド）が、承認待ち・完了・失敗などの状態を自分の status に書く。管理アプリはそれを読んでカードを動かし（作業中 → あなた待ちなど）、あなたに通知する。ワーカーの状態の変化は manager の inbox にも知らせる</td></tr>
+  <tr><td>⑧</td><td>管理アプリが manager の inbox に見回りを入れる。決まった間隔のほか、collector から新着が届いたときにも入れる</td></tr>
+  <tr><td>⑨</td><td>あなたが管理アプリのかんばんを使う（頼みごとの起票、「あなた待ち」への回答、結果の確認）。管理アプリは通知であなたを呼ぶ</td></tr>
+</table>
+
+<h2>かんばん</h2>
+<p class="note">ボードのデータは管理アプリがホストに持ち、どのコンテナにも渡さない。manager はカードの依頼でだけボードを変えられる。ワーカーはボードに触れず、進み具合は manager に報告する。</p>
+<table>
+  <tr><th>列</th><th>入るカード</th><th>誰が動かすか</th></tr>
+  <tr><td>受付</td><td>あなたの頼みごと、collector の要約から manager が拾った作業</td><td>manager が起票する。あなたもボードから起票できる（manager の inbox にも届く）</td></tr>
+  <tr><td>手配中</td><td>manager が作業を分け、ワーカーの起動を依頼したもの</td><td>manager</td></tr>
+  <tr><td>作業中</td><td>ワーカーが動いているもの</td><td>管理アプリ（起動の依頼を実行したとき）</td></tr>
+  <tr><td>あなた待ち</td><td>承認待ちで止まったもの、規則の範囲外の依頼、manager からの相談</td><td>管理アプリ（status と配達係から自動で）</td></tr>
+  <tr><td>確認</td><td>ワーカーが終わり、manager がまとめた結果</td><td>manager</td></tr>
+  <tr><td>完了</td><td>あなたが確認して閉じたもの</td><td>あなた</td></tr>
+</table>
+<table>
+  <tr><th>カードに載せるもの</th><th>内容</th></tr>
+  <tr><td>基本の情報</td><td>題名、依頼元（あなた・メール・Teams）、担当（worker-N）、作業ディレクトリとブランチ</td></tr>
+  <tr><td>最新の状況</td><td>manager の一言、ワーカーの status</td></tr>
+  <tr><td>ボタン</td><td>ターミナルを開く（<code>koya attach</code>）、承認、差し戻し（manager へのメッセージになる）、中止（ワーカーの停止）</td></tr>
+</table>
+
+<h2>役割分担</h2>
+<table>
+  <tr><th>やること</th><th>管理アプリ（金庫番）</th><th>manager（番頭）</th><th>あなた（主人）</th></tr>
+  <tr><td>ワーカーを起動・停止するか決める</td><td>×</td><td>○</td><td>規則の範囲外のときだけ</td></tr>
+  <tr><td>実際に <code>koya run</code> などを実行する</td><td>○（規則の範囲だけ）</td><td>×</td><td>—</td></tr>
+  <tr><td>規則を決める・変える</td><td>×</td><td>×</td><td>○</td></tr>
+  <tr><td>ワーカーに作業を指示し、結果をまとめる</td><td>×</td><td>○</td><td>—</td></tr>
+  <tr><td>カードを起票・更新する</td><td>○（状態の変化で自動）</td><td>○（依頼で）</td><td>○（頼みごと・完了）</td></tr>
+  <tr><td>ワーカーの状態を知る</td><td>○</td><td>○（管理アプリが知らせる）</td><td>○（一覧・通知）</td></tr>
+  <tr><td>動き出すきっかけ</td><td>規則で決めた出来事</td><td>見回り・新着・あなたの頼みごと</td><td>通知</td></tr>
+</table>
+
+<h2>manager が出せる依頼</h2>
+<table>
+  <tr><th>依頼</th><th>書く内容</th><th>管理アプリが確かめること（規則ファイル）</th></tr>
+  <tr><td>ワーカーの起動</td><td>プロファイル・作業ディレクトリ・セッション名・最初の指示</td><td>許された組み合わせか、同時に動かす数と1日の起動回数の上限を超えないか</td></tr>
+  <tr><td>ワーカーの停止</td><td>セッション名</td><td>manager の依頼で起動したワーカーか</td></tr>
+  <tr><td>片付け（コンテナの削除）</td><td>プロファイル・作業ディレクトリ</td><td>中に動いているセッションが残っていないか</td></tr>
+  <tr><td>カードの起票・更新</td><td>題名・列・担当・状況の一言</td><td>「完了」へは動かせない（閉じるのはあなただけ）</td></tr>
+</table>
+
+<h2>コンテナごとに見える範囲</h2>
+<p class="note">この構成の目的。ここに無いディレクトリは、そのコンテナからは見えない。</p>
+<table>
+  <tr><th>コンテナ</th><th>プロファイル</th><th>カレントディレクトリ（koya がマウント）</th><th>追加でマウント（-v）</th><th>渡さないもの</th></tr>
+  <tr><td>manager</td><td>manager</td><td>作業ディレクトリ（読み取りだけ）</td><td>mailbox/manager/</td><td rowspan="4">規則ファイル、かんばんのデータ、naisen（ホストでコマンドを実行できるツール）、<code>--dood</code>（ホストのコンテナを操作できるオプション）、ほかのコンテナの受け取り箱</td></tr>
+  <tr><td>worker 用（worker-1, 2 …）</td><td>dev など作業の種類ごと</td><td>作業ディレクトリ（読み書き）</td><td>mailbox/dev/</td></tr>
+  <tr><td>collector-mail</td><td>collector-mail</td><td>collector-mail 専用の空のディレクトリ</td><td>mailbox/collector-mail/</td></tr>
+  <tr><td>collector-teams</td><td>collector-teams</td><td>collector-teams 専用の空のディレクトリ</td><td>mailbox/collector-teams/</td></tr>
+</table>
+
+<h2>配ってよい宛先（規則ファイルの一部）</h2>
+<table>
+  <tr><th>送り手</th><th>宛先</th><th>中身</th></tr>
+  <tr><td>collector-mail・collector-teams</td><td>manager</td><td>収集結果の要約</td></tr>
+  <tr><td>manager</td><td>worker-N</td><td>作業の指示</td></tr>
+  <tr><td>manager</td><td>管理アプリ</td><td>依頼（起動・停止・片付け、カードの起票・更新）</td></tr>
+  <tr><td>worker-N</td><td>manager</td><td>作業の完了・相談</td></tr>
+  <tr><td>管理アプリ</td><td>manager</td><td>見回り、ワーカーの状態の変化</td></tr>
+  <tr><td colspan="3">上以外（worker 同士、worker から collector、worker や collector から管理アプリへの依頼など）は配らない</td></tr>
+</table>
+
+<h2>注意点・未決定のこと</h2>
+<ul>
+  <li>koya のコンテナは「ディレクトリ × プロファイル」ごとに1つ。同じ種類の worker は同じコンテナに tmux セッションとして並ぶので、マウントも永続ホームも共有になる。種類ごとに範囲を分けたいときは、プロファイルを分ける。</li>
+  <li>同じコンテナの worker 同士は、互いの受け取り箱（mailbox/dev/ の中）も見える。受け取り箱 MCP は、tmux のセッション名から自分の名前を決め、自分の分だけを読み書きする。</li>
+  <li><code>-v</code> や <code>--ro</code> などのオプションは、コンテナを作るときだけ効く。範囲を変えるときは <code>koya rm -f</code> で作り直す。</li>
+  <li>Claude Code のセッション間メッセージ（同じマシンのセッション同士で送る機能）は、コンテナをまたぐと使えない見込みなので使わない。</li>
+  <li><strong>未決定:</strong> worker を確認なしで動かすか（<code>--dangerously-skip-permissions</code>）。確認ありだと承認待ちのたびに止まり、あなたの回答が要る。確認なしだと止まらないが、ネットワークにはつながっているので、作業ディレクトリの中身を外へ送るような操作は防げない。</li>
+</ul>
+
+</body>
+</html>

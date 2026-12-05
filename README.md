@@ -1,0 +1,80 @@
+# banto
+
+Claude Code の複数のセッションを、番頭（manager）と金庫番（管理アプリ）の体制で動かすデスクトップアプリ。
+各セッションは koya の隔離コンテナで動き、見てよいディレクトリだけが渡される。
+
+- 設計: [docs/design.md](docs/design.md)
+- 構成図: [claude-hub-architecture.html](claude-hub-architecture.html)
+
+## 構成
+
+| 場所 | 中身 |
+|---|---|
+| `crates/banto-core` | 共通の型（メッセージ・規則・状態）と受け取り箱の読み書き |
+| `crates/banto-mailbox` | 受け取り箱 MCP と hook の処理（コンテナの中で動く Linux 用のバイナリ） |
+| `app/src-tauri` | 管理アプリの裏側（配達係・起動・かんばん・ターミナル） |
+| `app/src` | 管理アプリの画面（React） |
+| `profiles` | banto 用の koya プロファイル（管理アプリが起動時に koya の置き場所へ書く） |
+
+## 開発（WSL2 の koya コンテナの中）
+
+前提: koya（`go install github.com/perorin0418/koya/cmd/koya@latest`）、Rust、Node、Tauri の依存パッケージ（docs/design.md の 5 章）。
+開発用のコンテナの中では、D ドライブを `/mnt/d` から使う（`sudo ln -s /d /mnt/d`。理由は docs/design.md の 5 章）。
+
+```bash
+export CARGO_TARGET_DIR=/var/tmp/banto-target
+dohyo cargo test --workspace                       # テスト
+dohyo cargo build -p banto-mailbox -p banto        # ビルド
+
+# 画面の開発サーバー（別の端末で）
+cd app && node node_modules/vite/bin/vite.js --port 1420 --strictPort
+
+# 管理アプリ（データディレクトリと作業ディレクトリは、コンテナのランタイムから見える場所に置く）
+BANTO_DATA_DIR=<試験用のデータディレクトリ> \
+BANTO_MAILBOX_BIN=$CARGO_TARGET_DIR/debug/banto-mailbox \
+BANTO_KOYA=$(command -v koya) \
+$CARGO_TARGET_DIR/debug/banto
+```
+
+試験用のデータディレクトリ・作業ディレクトリ・ビルドの出力は、ワークツリーを並べるフォルダー（リポジトリの親）には置かず、一時フォルダーに置く（Windows なら `%TEMP%` の下）。
+
+D: ドライブ（`/d`・`/mnt/d`）の上では、開発サーバーがファイルの変更に気づかず、古い画面を配り続けることがある。画面のコードを変えたら、開発サーバーを起動し直す。
+
+アイコンは `app/src-tauri/icons/icon.svg` が元。変えたら `cd app && node_modules/.bin/tauri icon src-tauri/icons/icon.svg` で各サイズを作り直す（作られる `android/`・`ios/` は使わないので消す）。
+
+| 環境変数 | 意味 |
+|---|---|
+| `BANTO_DATA_DIR` | データディレクトリ（規則ファイル・かんばん・受け取り箱）。省略するとアプリのデータディレクトリ |
+| `BANTO_MAILBOX_BIN` | コンテナに渡す banto-mailbox の場所 |
+| `BANTO_KOYA` / `BANTO_DOCKER` | koya と docker のコマンド |
+| `BANTO_KOYA_PROFILES` | koya のユーザー定義プロファイルの置き場所 |
+| `BANTO_CLAUDE_TOKEN` | Claude Code のトークン。`<データ>/claude-token` が無いときだけ使う |
+
+## Claude Code のトークン
+
+各セッションは、`claude setup-token` で作ったトークンで動く。手元で次を実行し、表示されたトークンをデータディレクトリの `claude-token` に1行で書く。
+
+```sh
+claude setup-token
+```
+
+トークンはリポジトリや rules.yaml には入れない。初回の確認（テーマ・フォルダーの信頼）は、管理アプリがセッションを作る前に済ませておく（docs/design.md 4.6）。
+
+## Windows 用の exe
+
+画面（`app/dist`）と、コンテナの中で動く `banto-mailbox`（Linux 用）は WSL で作り、exe は Windows で作る。
+
+```sh
+# WSL（または koya の中）で
+(cd app && npm run build)
+cargo build --release -p banto-mailbox
+```
+
+```bat
+rem Windows で（リポジトリの直下から）
+set "CARGO_TARGET_DIR=%TEMP%\banto-target-win"
+cargo build --release -p banto --features tauri/custom-protocol
+```
+
+exe は `%TEMP%\banto-target-win\release\banto.exe` にできる。`banto.exe` と同じフォルダーに Linux 用の `banto-mailbox` を置く。banto は、環境変数 `BANTO_MAILBOX_BIN` → exe と同じフォルダー → 同梱のリソース、の順に探す。
+データディレクトリは既定で `%APPDATA%\banto`。トークンが無いと、起動したときに「設定」の画面が開く。作業種別（名前・koya のプロファイル・作業ディレクトリ・確認なしで動かすか）と、Claude Code のトークンを入れて保存する（規則ファイルの `workers` と、データディレクトリの `claude-token` に書かれる）。後から変えるときは、右上の「設定」から開く。作業種別のプロファイルが koya に無ければ、banto が作る。manager の作業ディレクトリは、データディレクトリの `manager-workdir`（空のフォルダー）を自動で使う。

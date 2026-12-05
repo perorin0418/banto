@@ -1,0 +1,35 @@
+[package]
+name = "banto"
+description = "Claude Code の複数のセッションを、番頭と金庫番の体制で動かす管理アプリ"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "banto_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+banto-core = { path = "../../crates/banto-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-dialog = "2"
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+portable-pty = "0.9"
+base64 = "0.22"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile.workspace = true
+ulid.workspace = true

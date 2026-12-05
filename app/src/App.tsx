@@ -1,0 +1,1004 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { RefObject } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { api, describeRequest, MODEL_SUGGESTIONS, onOverviewChanged, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard } from "./api";
+import { TerminalPane } from "./TerminalPane";
+import logo from "../src-tauri/icons/icon.svg";
+import "./App.css";
+
+type Ask = { title: string; label: string; onOk: (text: string) => Promise<void> };
+
+type Theme = "auto" | "light" | "dark";
+const THEMES: { id: Theme; label: string }[] = [
+  { id: "auto", label: "自動" },
+  { id: "light", label: "ライト" },
+  { id: "dark", label: "ダーク" },
+];
+
+/** 画面の色（自動・ライト・ダーク）。選んだものはこの端末に覚えておく。 */
+function useTheme(): [Theme, (t: Theme) => void] {
+  const [theme, setTheme] = useState<Theme>(() => {
+    try {
+      const t = localStorage.getItem("banto.theme");
+      if (t === "light" || t === "dark" || t === "auto") return t;
+    } catch {
+      /* 保存できない環境では自動のまま */
+    }
+    return "auto";
+  });
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "auto") delete root.dataset.theme;
+    else root.dataset.theme = theme;
+    try {
+      localStorage.setItem("banto.theme", theme);
+    } catch {
+      /* 覚えられなくても表示は変わる */
+    }
+  }, [theme]);
+  return [theme, setTheme];
+}
+
+/**
+ * カードが列や順番を移ったとき、前の位置から今の位置へ滑らせる（FLIP）。
+ * 描き直した直後に、カードごとの前の位置との差だけ戻して表示し、そこから元へ動かす。
+ */
+function useCardMotion(container: RefObject<HTMLElement | null>, dep: unknown) {
+  const prev = useRef(new Map<string, { x: number; y: number }>());
+  useLayoutEffect(() => {
+    const root = container.current;
+    if (!root) return;
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const next = new Map<string, { x: number; y: number }>();
+    let crossing = 0;
+    root.querySelectorAll<HTMLElement>(".card[data-id]").forEach((el) => {
+      const id = el.dataset.id!;
+      // 動いている途中の見た目（transform）に左右されないよう、配置の上の位置で比べる
+      const now = layoutPos(el, root);
+      next.set(id, now);
+      if (reduce || prev.current.size === 0) return;
+      const before = prev.current.get(id);
+      if (!before) {
+        el.animate(
+          [
+            { opacity: 0, transform: "scale(0.96)" },
+            { opacity: 1, transform: "none" },
+          ],
+          { duration: 220, easing: "ease-out" },
+        );
+        return;
+      }
+      const dx = before.x - now.x;
+      const dy = before.y - now.y;
+      if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+      // 列をまたぐときは、持ち上げたように少し大きくして影を濃くし、ほかの列より手前に出す
+      const far = Math.abs(dx) > 1;
+      const base = getComputedStyle(el).boxShadow;
+      const lift = far ? getComputedStyle(root).getPropertyValue("--shadow-lift").trim() || base : base;
+      if (far) {
+        crossing++;
+        el.classList.add("moving");
+      }
+      const a = el.animate(
+        [
+          { transform: `translate(${dx}px, ${dy}px)${far ? " scale(1.03)" : ""}`, boxShadow: lift },
+          { transform: "none", boxShadow: base },
+        ],
+        { duration: far ? 380 : 240, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
+      );
+      if (far) {
+        // 列の枠で切れないよう、動いている間だけ列のはみ出しを見せる
+        root.classList.add("moving");
+        const done = () => {
+          el.classList.remove("moving");
+          if (--crossing === 0) root.classList.remove("moving");
+        };
+        a.onfinish = done;
+        a.oncancel = done;
+      }
+    });
+    prev.current = next;
+  }, [container, dep]);
+}
+
+/** 要素の、container から見た配置の上の位置（transform を含めず、スクロールは差し引く）。 */
+function layoutPos(el: HTMLElement, container: HTMLElement): { x: number; y: number } {
+  let x = 0;
+  let y = 0;
+  let n: HTMLElement | null = el;
+  while (n && n !== container) {
+    x += n.offsetLeft;
+    y += n.offsetTop;
+    const parent = n.offsetParent as HTMLElement | null;
+    // offsetParent までの間にあるスクロールする要素のずれを差し引く
+    for (let p: HTMLElement | null = n.parentElement; p && p !== parent; p = p.parentElement) {
+      x -= p.scrollLeft;
+      y -= p.scrollTop;
+    }
+    n = parent;
+  }
+  return { x, y };
+}
+
+export default function App() {
+  const [ov, setOv] = useState<Overview | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [term, setTerm] = useState<string | null>(null);
+  const [sideTab, setSideTab] = useState<"chat" | "status">("chat");
+  const [detail, setDetail] = useState<Card | null>(null);
+  const [ask, setAsk] = useState<Ask | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [theme, setTheme] = useTheme();
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const setupChecked = useRef(false);
+  const boardRef = useRef<HTMLElement>(null);
+  useCardMotion(boardRef, ov);
+
+  const refresh = useCallback(() => {
+    api.overview().then(setOv).catch((e) => setError(String(e)));
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    const un = onOverviewChanged(refresh);
+    const t = setInterval(refresh, 5000);
+    return () => {
+      un.then((f) => f());
+      clearInterval(t);
+    };
+  }, [refresh]);
+
+  const run = useCallback(
+    async (f: () => Promise<unknown>) => {
+      setBusy(true);
+      setError(null);
+      try {
+        await f();
+      } catch (e) {
+        setError(String(e));
+      } finally {
+        setBusy(false);
+        refresh();
+      }
+    },
+    [refresh],
+  );
+
+  // 最初に読み込んだとき、設定が足りなければ設定の画面を開く
+  useEffect(() => {
+    if (ov && !setupChecked.current) {
+      setupChecked.current = true;
+      if (!ov.token_set) setSetupOpen(true);
+    }
+  }, [ov]);
+
+  const live = useMemo(() => new Map((ov?.sessions ?? []).map((s) => [s.name, s])), [ov]);
+  const approvalByCard = useMemo(
+    () => new Map((ov?.approvals ?? []).filter((a) => a.card !== null).map((a) => [a.card!, a])),
+    [ov],
+  );
+
+  if (!ov) {
+    return <div className="loading">{error ?? "読み込み中…"}</div>;
+  }
+  const manager = live.get("manager");
+  // あなた待ち: 「あなた待ち」の列のカードと、カードの無い承認待ち（チャットに出る作業種別の登録など）
+  const waiting = ov.cards.filter((c) => c.column === "waiting_you").length + ov.approvals.filter((a) => a.card === null).length;
+
+  return (
+    <div className="app">
+      <header className="top">
+        <div className="brand">
+          <img className="logo" src={logo} alt="" aria-hidden />
+          <span>banto</span>
+        </div>
+        <div className="top-status">
+          {waiting > 0 ? (
+            <span className="pill alert">あなた待ち {waiting} 件</span>
+          ) : (
+            <span className="pill calm">あなた待ちはありません</span>
+          )}
+        </div>
+        <div className="top-actions">
+          <div className="theme-switch" role="radiogroup" aria-label="画面の色">
+            {THEMES.map((t) => (
+              <button
+                key={t.id}
+                role="radio"
+                aria-checked={theme === t.id}
+                className={theme === t.id ? "on" : ""}
+                onClick={() => setTheme(t.id)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          {!manager && (
+            <button
+              className="btn"
+              disabled={busy || !ov.manager_configured}
+              title={ov.manager_configured ? "" : "規則ファイルの manager.workdir を設定してください"}
+              onClick={() => run(api.startManager)}
+            >
+              manager を起動
+            </button>
+          )}
+          <button className="btn" onClick={() => setArchiveOpen(true)}>
+            アーカイブ
+          </button>
+          <button className="btn" onClick={() => setSetupOpen(true)}>
+            設定
+          </button>
+        </div>
+      </header>
+
+      {!ov.token_set && (
+        <div className="banner warn">
+          Claude Code のトークンが未設定です。
+          <button className="btn small" onClick={() => setSetupOpen(true)}>設定を開く</button>
+        </div>
+      )}
+      {ov.rules_error && (
+        <div className="banner error">
+          規則ファイルを読めないため、配達と依頼の実行を止めています: {ov.rules_error}
+        </div>
+      )}
+      {error && (
+        <div className="banner error" onClick={() => setError(null)}>
+          {error}
+        </div>
+      )}
+
+      <main className="main">
+        <section className="board" aria-label="かんばん" ref={boardRef}>
+          {ov.columns.map((col) => (
+            <Column
+              key={col.id}
+              id={col.id}
+              label={col.label}
+              cards={ov.cards.filter((c) => c.column === col.id)}
+              live={live}
+              approvals={approvalByCard}
+              onDrop={(card) => run(() => api.moveCard(card, col.id))}
+              onOpen={setDetail}
+              onTerm={setTerm}
+              onApprove={(a) => run(() => api.approve(a.id))}
+              onReject={(a) =>
+                setAsk({
+                  title: "依頼を却下する",
+                  label: "却下の理由（manager に伝わります）",
+                  onOk: (t) => api.reject(a.id, t),
+                })
+              }
+              onDone={(c) => run(() => api.moveCard(c.id, "done"))}
+              onArchive={(ids) => run(() => api.archiveCards(ids))}
+              onSendBack={(c) =>
+                setAsk({
+                  title: `#${c.id} を差し戻す`,
+                  label: "差し戻しの理由（manager に伝わります）",
+                  onOk: (t) => api.sendBack(c.id, t),
+                })
+              }
+            />
+          ))}
+        </section>
+
+        <aside className="side">
+          <div className="side-tabs" role="tablist">
+            <button role="tab" aria-selected={sideTab === "chat"} className={sideTab === "chat" ? "on" : ""} onClick={() => setSideTab("chat")}>
+              番頭
+            </button>
+            <button role="tab" aria-selected={sideTab === "status"} className={sideTab === "status" ? "on" : ""} onClick={() => setSideTab("status")}>
+              様子
+            </button>
+          </div>
+          {sideTab === "chat" ? (
+            <ChatPanel
+              chat={ov.chat}
+              approvals={ov.approvals.filter((a) => a.card === null)}
+              manager={manager}
+              managerModel={ov.manager_model}
+              onModel={(x) => run(() => api.setManagerModel(x))}
+              tokenSet={ov.token_set}
+              onSend={(t, d) => api.chatSend(t, d).finally(refresh)}
+              onTerm={() => setTerm("manager")}
+              onApprove={(a) => run(() => api.approve(a.id))}
+              onReject={(a) =>
+                setAsk({
+                  title: "依頼を却下する",
+                  label: "却下の理由（manager に伝わります）",
+                  onOk: (t) => api.reject(a.id, t),
+                })
+              }
+            />
+          ) : (
+          <div className="side-scroll">
+          <h2>セッション</h2>
+          {ov.sessions.length === 0 && <p className="muted">動いているセッションはありません。</p>}
+          <ul className="sessions">
+            {ov.sessions.map((s) => (
+              <SessionRow
+                key={s.name}
+                s={s}
+                onTerm={() => setTerm(s.name)}
+                onStop={() =>
+                  setAsk({
+                    title: `${s.name} を止める`,
+                    label: "確認のため、止めるセッションの名前を入力してください",
+                    onOk: async (t) => {
+                      if (t.trim() !== s.name) throw new Error("名前が一致しません");
+                      await api.stopSession(s.name);
+                    },
+                  })
+                }
+              />
+            ))}
+          </ul>
+
+          <h2>記録</h2>
+          <ol className="log">
+            {ov.log.map((l, i) => (
+              <li key={i}>
+                <time>{l.at.slice(11, 16)}</time> {l.text}
+              </li>
+            ))}
+          </ol>
+          <p className="muted small">
+            規則ファイル: <code>{ov.rules_path}</code>
+          </p>
+          </div>
+          )}
+        </aside>
+      </main>
+
+      {archiveOpen && <ArchiveDialog onClose={() => setArchiveOpen(false)} onOpen={setDetail} onChanged={refresh} />}
+      {setupOpen && <SetupDialog onClose={() => setSetupOpen(false)} onSaved={refresh} />}
+      {detail && <CardDialog card={detail} onClose={() => setDetail(null)} />}
+      {ask && <AskDialog ask={ask} onClose={() => setAsk(null)} onError={setError} after={refresh} />}
+      {term && <TerminalPane name={term} onClose={() => setTerm(null)} />}
+    </div>
+  );
+}
+
+function Column(props: {
+  id: ColumnId;
+  label: string;
+  cards: Card[];
+  live: Map<string, SessionView>;
+  approvals: Map<number, Approval>;
+  onDrop: (card: number) => void;
+  onOpen: (c: Card) => void;
+  onTerm: (name: string) => void;
+  onApprove: (a: Approval) => void;
+  onReject: (a: Approval) => void;
+  onDone: (c: Card) => void;
+  onSendBack: (c: Card) => void;
+  onArchive: (ids: number[]) => void;
+}) {
+  const [over, setOver] = useState(false);
+  return (
+    <div
+      className={`col col-${props.id}${over ? " over" : ""}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setOver(true);
+      }}
+      onDragLeave={() => setOver(false)}
+      onDrop={(e) => {
+        setOver(false);
+        const id = Number(e.dataTransfer.getData("text/plain"));
+        if (id) props.onDrop(id);
+      }}
+    >
+      <div className="col-head">
+        <span>{props.label}</span>
+        <span className="col-head-right">
+          {props.id === "done" && props.cards.length > 0 && (
+            <button className="btn small ghost" title="完了のカードをすべてアーカイブして、かんばんから隠す" onClick={() => props.onArchive([])}>
+              全部アーカイブ
+            </button>
+          )}
+          <span className="count">{props.cards.length}</span>
+        </span>
+      </div>
+      <div className="col-body">
+        {props.cards.map((c) => {
+          const a = props.approvals.get(c.id);
+          const worker = c.assignee ? props.live.get(c.assignee) : undefined;
+          return (
+            <article
+              key={c.id}
+              data-id={c.id}
+              className="card"
+              draggable
+              onDragStart={(e) => e.dataTransfer.setData("text/plain", String(c.id))}
+              onDoubleClick={() => props.onOpen(c)}
+            >
+              <div className="card-top">
+                <span className="card-id">#{c.id}</span>
+                {c.source && <span className="tag">{c.source}</span>}
+                {worker && <span className={`dot state-${worker.state ?? "start"}`} title={worker.state_label} />}
+              </div>
+              <button className="card-title" onClick={() => props.onOpen(c)}>
+                {c.title}
+              </button>
+              {c.assignee && <div className="card-meta">担当: {c.assignee}</div>}
+              {c.note && <div className="card-note">{c.note}</div>}
+              {a && <div className="card-approval">{describeRequest(a.request)}</div>}
+              <div className="card-actions">
+                {a && (
+                  <>
+                    <button className="btn small primary" onClick={() => props.onApprove(a)}>承認</button>
+                    <button className="btn small" onClick={() => props.onReject(a)}>却下</button>
+                  </>
+                )}
+                {c.column === "review" && (
+                  <>
+                    <button className="btn small primary" onClick={() => props.onDone(c)}>完了にする</button>
+                    <button className="btn small" onClick={() => props.onSendBack(c)}>差し戻す</button>
+                  </>
+                )}
+                {c.column === "done" && (
+                  <button className="btn small ghost" onClick={() => props.onArchive([c.id])}>アーカイブ</button>
+                )}
+                {worker && (
+                  <button className="btn small ghost" onClick={() => props.onTerm(worker.name)}>画面</button>
+                )}
+              </div>
+            </article>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SessionRow({ s, onTerm, onStop }: { s: SessionView; onTerm: () => void; onStop: () => void }) {
+  return (
+    <li className="session">
+      <div className="session-line">
+        <span className={`dot state-${s.state ?? "start"}`} />
+        <strong>{s.name}</strong>
+        <span className="muted">{s.state_label}</span>
+        {s.unread > 0 && <span className="pill small">未読 {s.unread}</span>}
+      </div>
+      {s.detail && <div className="session-detail">{s.detail}</div>}
+      <div className="session-sub muted small">
+        {s.profile}・{s.workdir}
+        {s.model && ` ・ ${s.model}`}
+        {s.card !== null && ` ・ #${s.card}`}
+      </div>
+      <div className="session-actions">
+        <button className="btn small" onClick={onTerm}>画面</button>
+        <button className="btn small danger" onClick={onStop}>止める</button>
+      </div>
+    </li>
+  );
+}
+
+function Modal({
+  title,
+  onClose,
+  children,
+  wide,
+  keepOnBackdrop,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+  wide?: boolean;
+  /** 外側をクリックしても閉じない（入力の途中で失わないように） */
+  keepOnBackdrop?: boolean;
+}) {
+  useEffect(() => {
+    const f = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", f);
+    return () => window.removeEventListener("keydown", f);
+  }, [onClose]);
+  return (
+    <div className="modal-back" onMouseDown={keepOnBackdrop ? undefined : onClose}>
+      <div className={wide ? "modal wide" : "modal"} role="dialog" aria-label={title} onMouseDown={(e) => e.stopPropagation()}>
+        <h3>{title}</h3>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** フォルダーの印（絵文字のフォントが無い環境でも同じに見えるよう、図で描く）。 */
+function FolderIcon() {
+  return (
+    <svg className="icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden>
+      <path d="M1.5 3.5h4.2l1.5 1.6h7.3v7.4a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** 番頭（manager）とのチャット。あなたの言葉は manager の受け取り箱へ、manager の返事はここに出る。 */
+function ChatPanel(props: {
+  chat: ChatEntry[];
+  approvals: Approval[];
+  manager: SessionView | undefined;
+  managerModel: string | null;
+  onModel: (model: string | null) => void;
+  tokenSet: boolean;
+  onSend: (text: string, dirs: string[]) => Promise<unknown>;
+  onTerm: () => void;
+  onApprove: (a: Approval) => void;
+  onReject: (a: Approval) => void;
+}) {
+  const [text, setText] = useState("");
+  const [dirs, setDirs] = useState<string[]>([]);
+  const [sending, setSending] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const list = useRef<HTMLOListElement>(null);
+  const last = props.chat.length ? props.chat[props.chat.length - 1].id : 0;
+  useEffect(() => {
+    const el = list.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [last, props.approvals.length, sending]);
+  const addDirs = async () => {
+    const r = await openDialog({ directory: true, multiple: true });
+    const picked = Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
+    setDirs([...dirs, ...picked.filter((p) => !dirs.includes(p))]);
+  };
+  const send = async () => {
+    const t = text.trim();
+    if ((!t && dirs.length === 0) || sending) return;
+    setSending(true);
+    setErr(null);
+    try {
+      await props.onSend(t, dirs);
+      setText("");
+      setDirs([]);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setSending(false);
+    }
+  };
+  const m = props.manager;
+  const who = (from: string) => (from === "master" ? "あなた" : from === "manager" ? "番頭" : from);
+  return (
+    <div className="chat">
+      <div className="chat-head">
+        <span className={`dot state-${m?.state ?? (m ? "start" : "none")}`} />
+        <span className="chat-state">{m ? `番頭は${m.state_label}` : "番頭は休んでいます（話しかけると起動します）"}</span>
+        <select
+          className="model-select"
+          title="manager のモデル。動いている manager は、その場で切り替わります"
+          value={props.managerModel ?? ""}
+          onChange={(e) => props.onModel(e.target.value || null)}
+        >
+          <option value="">モデル: 既定</option>
+          {[...new Set([...(props.managerModel ? [props.managerModel] : []), ...MODEL_SUGGESTIONS])].map((x) => (
+            <option key={x} value={x}>
+              モデル: {x}
+            </option>
+          ))}
+        </select>
+        {m && (
+          <button className="btn small ghost" onClick={props.onTerm}>
+            画面
+          </button>
+        )}
+      </div>
+      <ol className="chat-list" ref={list}>
+        {props.chat.length === 0 && (
+          <li className="chat-empty muted">
+            番頭に、やってほしいことを話しかけてください。作業の種類（作業種別）を増やしたいときも、ここで頼めます。
+          </li>
+        )}
+        {props.chat.map((c) => (
+          <li
+            key={c.id}
+            className={`msg from-${c.from === "master" ? "me" : c.from === "banto" ? "app" : "them"}${c.from === "banto" && c.text.includes("\n") ? " long" : ""}`}
+          >
+            {c.from !== "banto" && (
+              <div className="msg-meta">
+                {who(c.from)} <time>{c.at.slice(11, 16)}</time>
+              </div>
+            )}
+            <div className="msg-body">{c.text}</div>
+          </li>
+        ))}
+        {props.approvals.map((a) => (
+          <li key={`a${a.id}`} className="msg from-app approval">
+            <div className="msg-body">{describeRequest(a.request)}</div>
+            <div className="msg-actions">
+              <button className="btn small primary" onClick={() => props.onApprove(a)}>承認</button>
+              <button className="btn small" onClick={() => props.onReject(a)}>却下</button>
+            </div>
+          </li>
+        ))}
+        {sending && <li className="msg from-app muted">送っています…</li>}
+      </ol>
+      {err && <p className="form-error">{err}</p>}
+      {dirs.length > 0 && (
+        <div className="chat-dirs" aria-label="見せるフォルダー">
+          {dirs.map((d) => (
+            <span className="dir-chip" key={d} title="ワーカーに読むだけで見せてよいフォルダー">
+              <FolderIcon /> {d}
+              <button className="btn ghost" aria-label={`${d} を外す`} onClick={() => setDirs(dirs.filter((x) => x !== d))}>
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="chat-input">
+        <button className="btn attach" title="ワーカーに読むだけで見せてよいフォルダーを添える" aria-label="フォルダーを見せる" onClick={addDirs}>
+          <FolderIcon />
+        </button>
+        <textarea
+          rows={3}
+          value={text}
+          placeholder={props.tokenSet ? "番頭に話しかける（Enter で送る、Shift+Enter で改行）" : "先に「設定」でトークンを入れてください"}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              send();
+            }
+          }}
+        />
+        <button className="btn primary" disabled={(!text.trim() && dirs.length === 0) || sending} onClick={send}>
+          送る
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const NEW_TYPE: WorkType = { name: "", profile: "banto-dev", workdirs: [""], skip_permissions: true, model: null, memory: null };
+
+/** モデルの候補（入力欄の list に使う）。 */
+function ModelList() {
+  return (
+    <datalist id="model-list">
+      {MODEL_SUGGESTIONS.map((m) => (
+        <option key={m} value={m} />
+      ))}
+    </datalist>
+  );
+}
+
+/** 設定: 作業種別（ワーカーの種類ごとのプロファイルと作業ディレクトリ）と、Claude Code のトークン。タブで分ける。 */
+function SetupDialog(props: { onClose: () => void; onSaved: () => void }) {
+  const [cur, setCur] = useState<SetupView | null>(null);
+  const [tab, setTab] = useState<"types" | "common" | "manager" | "token" | "paths">("types");
+  const [common, setCommon] = useState("");
+  const [managerModel, setManagerModel] = useState("");
+  const [types, setTypes] = useState<WorkType[]>([]);
+  const [sel, setSel] = useState(0);
+  const [token, setToken] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    api
+      .setup()
+      .then((v) => {
+        setCur(v);
+        setTypes(v.work_types.length ? v.work_types : [{ ...NEW_TYPE, name: "開発" }]);
+        setManagerModel(v.manager_model ?? "");
+        setCommon(v.common);
+        if (!v.token_set) setTab("token");
+      })
+      .catch((e) => setErr(String(e)));
+  }, []);
+  const update = (i: number, f: (t: WorkType) => WorkType) => setTypes(types.map((t, j) => (j === i ? f(t) : t)));
+  const pick = async (current: string): Promise<string | null> => {
+    const r = await openDialog({ directory: true, multiple: false, defaultPath: current || undefined });
+    return typeof r === "string" ? r : null;
+  };
+  const add = () => {
+    setTypes([...types, { ...NEW_TYPE }]);
+    setSel(types.length);
+  };
+  const remove = (i: number) => {
+    setTypes(types.filter((_, j) => j !== i));
+    setSel(Math.max(0, Math.min(sel, types.length - 2)));
+  };
+  const save = async () => {
+    setSaving(true);
+    setErr(null);
+    try {
+      await api.saveSetup({
+        work_types: types.map((x) => ({ ...x, model: x.model?.trim() ? x.model.trim() : null })),
+        manager_model: managerModel.trim() ? managerModel.trim() : null,
+        common,
+        token: token.trim() ? token.trim() : null,
+      });
+      props.onSaved();
+      props.onClose();
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+  // 選んだ作業種別が一覧の外にあれば、見える位置までスクロールする（足したばかりのものなど）
+  const listRef = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    listRef.current?.querySelector("button.on")?.scrollIntoView({ block: "nearest" });
+  }, [sel, types.length, tab]);
+  const t = types[sel];
+  const tabs: { id: typeof tab; label: string }[] = [
+    { id: "types", label: `作業種別（${types.length}）` },
+    { id: "common", label: "共通の指示" },
+    { id: "manager", label: "番頭" },
+    { id: "token", label: "Claude Code" },
+    { id: "paths", label: "保存先" },
+  ];
+  return (
+    <Modal title="設定" onClose={props.onClose} wide keepOnBackdrop>
+      {!cur && !err && <p className="muted">読み込み中…</p>}
+      <ModelList />
+      {cur && (
+        <div className="settings">
+          <div className="settings-tabs" role="tablist">
+            {tabs.map((x) => (
+              <button key={x.id} role="tab" aria-selected={tab === x.id} className={tab === x.id ? "on" : ""} onClick={() => setTab(x.id)}>
+                {x.label}
+                {x.id === "token" && !cur.token_set && <span className="tab-badge">未設定</span>}
+              </button>
+            ))}
+          </div>
+
+          {tab === "types" && (
+            <div className="wt-layout">
+              <div className="wt-list">
+                <ul ref={listRef}>
+                  {types.map((x, i) => (
+                    <li key={i}>
+                      <button className={i === sel ? "on" : ""} onClick={() => setSel(i)}>
+                        <span className="wt-list-name">{x.name.trim() || "（名前なし）"}</span>
+                        <span className="wt-list-sub">{x.profile}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <button className="btn small" onClick={add}>＋ 作業種別を足す</button>
+              </div>
+              <div className="wt-edit">
+                <p className="muted small">
+                  manager は、頼まれた作業に合う種別を選んでワーカーを起動します。ワーカーに見えるのは、その種別の作業ディレクトリだけです。チャットで番頭に頼んで登録することもできます。
+                </p>
+                {!t && <p className="muted">作業種別がありません。「＋ 作業種別を足す」から足してください。</p>}
+                {t && (
+                  <>
+                    <label className="field">
+                      <span>名前</span>
+                      <input value={t.name} placeholder="例: 開発、資料作成" onChange={(e) => update(sel, (x) => ({ ...x, name: e.target.value }))} />
+                    </label>
+                    <label className="field">
+                      <span>koya のプロファイル（永続ホーム ~/.claude が分かれます。無ければ作ります）</span>
+                      <input value={t.profile} onChange={(e) => update(sel, (x) => ({ ...x, profile: e.target.value }))} />
+                    </label>
+                    <div className="field">
+                      <span>作業ディレクトリ（ワークツリーが並ぶフォルダーなど）</span>
+                      {t.workdirs.map((d, k) => (
+                        <div className="path-row" key={k}>
+                          <input
+                            value={d}
+                            placeholder="例: D:\workspace\git\myproject"
+                            onChange={(e) => update(sel, (x) => ({ ...x, workdirs: x.workdirs.map((y, m) => (m === k ? e.target.value : y)) }))}
+                          />
+                          <button
+                            className="btn"
+                            onClick={async () => {
+                              const p = await pick(d);
+                              if (p) update(sel, (x) => ({ ...x, workdirs: x.workdirs.map((y, m) => (m === k ? p : y)) }));
+                            }}
+                          >
+                            参照
+                          </button>
+                          {t.workdirs.length > 1 && (
+                            <button className="btn ghost" aria-label="このディレクトリを消す" onClick={() => update(sel, (x) => ({ ...x, workdirs: x.workdirs.filter((_, m) => m !== k) }))}>×</button>
+                          )}
+                        </div>
+                      ))}
+                      <button className="btn small add-row" onClick={() => update(sel, (x) => ({ ...x, workdirs: [...x.workdirs, ""] }))}>＋ ディレクトリ</button>
+                    </div>
+                    <label className="field">
+                      <span>既定のモデル（manager が指定しなかったときに使う。空なら Claude Code の既定）</span>
+                      <input
+                        list="model-list"
+                        value={t.model ?? ""}
+                        placeholder="例: sonnet、opus"
+                        onChange={(e) => update(sel, (x) => ({ ...x, model: e.target.value }))}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>覚え書き（この種別のワーカーが、作業のたびに書き足して育てる。ここで直してもよい）</span>
+                      <textarea
+                        className="memo"
+                        rows={6}
+                        value={t.memory ?? ""}
+                        placeholder="まだありません。最初のワーカーが書き始めます。"
+                        onChange={(e) => update(sel, (x) => ({ ...x, memory: e.target.value }))}
+                      />
+                    </label>
+                    <label className="check">
+                      <input type="checkbox" checked={t.skip_permissions} onChange={(e) => update(sel, (x) => ({ ...x, skip_permissions: e.target.checked }))} />
+                      確認なしで動かす（--dangerously-skip-permissions）
+                    </label>
+                    <div className="wt-danger">
+                      <button className="btn small danger" onClick={() => remove(sel)}>この作業種別を消す</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === "common" && (
+            <div className="settings-body common-body">
+              <label className="field grow">
+                <span>全作業種別に共通の指示（各ワーカーの CLAUDE.md にあたるもの。Markdown で書く）</span>
+                <textarea
+                  className="memo grow"
+                  value={common}
+                  placeholder={"例:\n- 回答は日本語で書く\n- コミットはしない。差分を報告する\n- 秘密の値はファイルに書かない"}
+                  onChange={(e) => setCommon(e.target.value)}
+                />
+              </label>
+              <p className="muted small">
+                ワーカーを起動するたびに、Claude Code に追加の指示として渡します（作業ディレクトリの CLAUDE.md は変えません）。manager には渡しません。
+              </p>
+            </div>
+          )}
+
+          {tab === "manager" && (
+            <div className="settings-body">
+              <label className="field">
+                <span>manager のモデル（空なら Claude Code の既定）</span>
+                <input list="model-list" value={managerModel} placeholder="例: opus、sonnet" onChange={(e) => setManagerModel(e.target.value)} />
+              </label>
+              <p className="muted small">
+                保存すると、動いている manager はその場で切り替わります（既定に戻すときは、次に manager を起動したときから）。チャットの欄の上でも切り替えられます。
+                ワーカーのモデルは、作業種別の「既定のモデル」か、manager が作業を頼むときの指定で決まります。
+              </p>
+            </div>
+          )}
+
+          {tab === "token" && (
+            <div className="settings-body">
+              <label className="field">
+                <span>Claude Code のトークン（{cur.token_set ? "設定済み。変えるときだけ入力" : "未設定"}）</span>
+                <input type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder={cur.token_set ? "••••••••（今のまま）" : "sk-ant-oat01-…"} autoComplete="off" />
+              </label>
+              <p className="muted small">
+                端末で <code>claude setup-token</code> を実行すると作れます（Claude のサブスクリプションで使えます）。データディレクトリの claude-token に保存し、各セッションに渡します。
+              </p>
+            </div>
+          )}
+
+          {tab === "paths" && (
+            <div className="settings-body">
+              <dl className="paths">
+                <dt>規則ファイル</dt>
+                <dd><code>{cur.rules_path}</code></dd>
+                <dt>データディレクトリ</dt>
+                <dd><code>{cur.data_dir}</code></dd>
+                <dt>manager の作業ディレクトリ（自動）</dt>
+                <dd><code>{cur.manager_workdir}</code></dd>
+              </dl>
+              <p className="muted small">保存すると規則ファイルは決まった形で書き直され、手で書き足したコメントは消えます。</p>
+            </div>
+          )}
+        </div>
+      )}
+      {err && <p className="form-error">{err}</p>}
+      <div className="modal-actions">
+        <button className="btn" onClick={props.onClose}>閉じる</button>
+        <button className="btn primary" disabled={!cur || saving} onClick={save}>保存</button>
+      </div>
+    </Modal>
+  );
+}
+
+/** アーカイブしたカードの一覧。戻すと完了の列に出る。 */
+function ArchiveDialog(props: { onClose: () => void; onOpen: (c: Card) => void; onChanged: () => void }) {
+  const [cards, setCards] = useState<ArchivedCard[] | null>(null);
+  const [q, setQ] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const load = useCallback(() => {
+    api.archivedCards().then(setCards).catch((e) => setErr(String(e)));
+  }, []);
+  useEffect(load, [load]);
+  const shown = (cards ?? []).filter((c) => !q.trim() || `${c.title} ${c.note ?? ""} ${c.assignee ?? ""}`.includes(q.trim()));
+  return (
+    <Modal title={`アーカイブ（${cards?.length ?? 0}）`} onClose={props.onClose} wide>
+      <input className="archive-search" placeholder="題名・状況・担当で絞り込む" value={q} onChange={(e) => setQ(e.target.value)} />
+      {!cards && !err && <p className="muted">読み込み中…</p>}
+      {cards && cards.length === 0 && <p className="muted">アーカイブしたカードはありません。完了の列から「アーカイブ」で移せます。</p>}
+      <ul className="archive-list">
+        {shown.map((c) => (
+          <li key={c.id}>
+            <div className="archive-main">
+              <button className="card-title" onClick={() => props.onOpen(c)}>
+                <span className="card-id">#{c.id}</span> {c.title}
+              </button>
+              <div className="card-meta">
+                アーカイブ {c.archived_at.slice(0, 16)}
+                {c.assignee ? `・担当 ${c.assignee}` : ""}
+              </div>
+              {c.note && <div className="card-note">{c.note}</div>}
+            </div>
+            <button
+              className="btn small"
+              onClick={async () => {
+                try {
+                  await api.unarchiveCard(c.id);
+                  load();
+                  props.onChanged();
+                } catch (e) {
+                  setErr(String(e));
+                }
+              }}
+            >
+              戻す
+            </button>
+          </li>
+        ))}
+      </ul>
+      {err && <p className="form-error">{err}</p>}
+      <div className="modal-actions">
+        <button className="btn" onClick={props.onClose}>閉じる</button>
+      </div>
+    </Modal>
+  );
+}
+
+function CardDialog({ card, onClose }: { card: Card; onClose: () => void }) {
+  const [hist, setHist] = useState<[string, string, string][] | null>(null);
+  useEffect(() => {
+    api.cardHistory(card.id).then(setHist).catch(() => setHist([]));
+  }, [card.id]);
+  return (
+    <Modal title={`#${card.id} ${card.title}`} onClose={onClose}>
+      {card.note && <p className="card-note">{card.note}</p>}
+      <h4>履歴</h4>
+      <ol className="history">
+        {(hist ?? []).map(([at, actor, d], i) => (
+          <li key={i}>
+            <time>{at}</time> <strong>{actor}</strong> {d}
+          </li>
+        ))}
+      </ol>
+      <div className="modal-actions">
+        <button className="btn" onClick={onClose}>閉じる</button>
+      </div>
+    </Modal>
+  );
+}
+
+function AskDialog({ ask, onClose, onError, after }: { ask: Ask; onClose: () => void; onError: (e: string) => void; after: () => void }) {
+  const [text, setText] = useState("");
+  return (
+    <Modal title={ask.title} onClose={onClose}>
+      <label className="field">
+        <span>{ask.label}</span>
+        <input autoFocus value={text} onChange={(e) => setText(e.target.value)} />
+      </label>
+      <div className="modal-actions">
+        <button className="btn" onClick={onClose}>やめる</button>
+        <button
+          className="btn primary"
+          disabled={!text.trim()}
+          onClick={() =>
+            ask
+              .onOk(text.trim())
+              .then(onClose)
+              .catch((e) => onError(String(e instanceof Error ? e.message : e)))
+              .finally(after)
+          }
+        >
+          OK
+        </button>
+      </div>
+    </Modal>
+  );
+}

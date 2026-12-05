@@ -1,0 +1,431 @@
+//! banto の管理アプリ（Tauri の裏側）。
+
+mod core;
+mod db;
+mod pty;
+mod runtime;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use banto_core::Column;
+use base64::Engine;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
+
+use crate::core::{ArchivedCard, Core, Overview, Paths, SetupInput, SetupView};
+use crate::pty::Terminals;
+use crate::runtime::Koya;
+
+struct App {
+    core: Arc<Core>,
+    terms: Arc<Terminals>,
+}
+
+type CmdResult<T> = Result<T, String>;
+
+fn err(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+/// 時間のかかる処理（docker・koya を呼ぶもの）を、画面を止めないよう別のスレッドで動かす。
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> CmdResult<T> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn overview(app: State<'_, App>) -> CmdResult<Overview> {
+    let core = app.core.clone();
+    blocking(move || core.overview()).await
+}
+
+#[tauri::command]
+async fn setup(app: State<'_, App>) -> CmdResult<SetupView> {
+    let core = app.core.clone();
+    blocking(move || core.setup()).await
+}
+
+#[tauri::command]
+async fn save_setup(app: State<'_, App>, handle: AppHandle, input: SetupInput) -> CmdResult<()> {
+    let core = app.core.clone();
+    blocking(move || core.save_setup(input)).await?;
+    let _ = handle.emit("overview-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn chat_send(
+    app: State<'_, App>,
+    handle: AppHandle,
+    text: String,
+    dirs: Option<Vec<String>>,
+) -> CmdResult<()> {
+    let core = app.core.clone();
+    let dirs = dirs.unwrap_or_default();
+    let r = blocking(move || core.chat_send(&text, &dirs)).await;
+    let _ = handle.emit("overview-changed", ());
+    r
+}
+
+#[tauri::command]
+async fn archive_cards(
+    app: State<'_, App>,
+    handle: AppHandle,
+    cards: Vec<i64>,
+) -> CmdResult<usize> {
+    let core = app.core.clone();
+    let r = blocking(move || core.archive_cards(&cards)).await;
+    let _ = handle.emit("overview-changed", ());
+    r
+}
+
+#[tauri::command]
+async fn unarchive_card(app: State<'_, App>, handle: AppHandle, card: i64) -> CmdResult<()> {
+    let core = app.core.clone();
+    let r = blocking(move || core.unarchive_card(card)).await;
+    let _ = handle.emit("overview-changed", ());
+    r
+}
+
+#[tauri::command]
+async fn archived_cards(app: State<'_, App>) -> CmdResult<Vec<ArchivedCard>> {
+    let core = app.core.clone();
+    blocking(move || core.archived_cards()).await
+}
+
+#[tauri::command]
+async fn set_manager_model(
+    app: State<'_, App>,
+    handle: AppHandle,
+    model: Option<String>,
+) -> CmdResult<()> {
+    let core = app.core.clone();
+    let r = blocking(move || core.set_manager_model(model)).await;
+    let _ = handle.emit("overview-changed", ());
+    r
+}
+
+#[tauri::command]
+async fn card_history(app: State<'_, App>, card: i64) -> CmdResult<Vec<(String, String, String)>> {
+    let core = app.core.clone();
+    blocking(move || core.card_history(card)).await
+}
+
+#[tauri::command]
+async fn start_manager(app: State<'_, App>, handle: AppHandle) -> CmdResult<()> {
+    let core = app.core.clone();
+    blocking(move || core.start_manager()).await?;
+    let _ = handle.emit("overview-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn create_card(
+    app: State<'_, App>,
+    handle: AppHandle,
+    title: String,
+    detail: String,
+) -> CmdResult<i64> {
+    let core = app.core.clone();
+    let id = blocking(move || core.create_card(&title, &detail)).await?;
+    let _ = handle.emit("overview-changed", ());
+    Ok(id)
+}
+
+#[tauri::command]
+async fn move_card(
+    app: State<'_, App>,
+    handle: AppHandle,
+    card: i64,
+    column: String,
+) -> CmdResult<()> {
+    let core = app.core.clone();
+    let col = Column::parse(&column).ok_or_else(|| format!("列 {column} はない"))?;
+    blocking(move || core.move_card(card, col)).await?;
+    let _ = handle.emit("overview-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn send_back(
+    app: State<'_, App>,
+    handle: AppHandle,
+    card: i64,
+    reason: String,
+) -> CmdResult<()> {
+    let core = app.core.clone();
+    blocking(move || core.send_back(card, &reason)).await?;
+    let _ = handle.emit("overview-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn approve(app: State<'_, App>, handle: AppHandle, approval: i64) -> CmdResult<()> {
+    let core = app.core.clone();
+    let r = blocking(move || core.approve(approval)).await;
+    let _ = handle.emit("overview-changed", ());
+    r
+}
+
+#[tauri::command]
+async fn reject(
+    app: State<'_, App>,
+    handle: AppHandle,
+    approval: i64,
+    reason: String,
+) -> CmdResult<()> {
+    let core = app.core.clone();
+    blocking(move || core.reject(approval, &reason)).await?;
+    let _ = handle.emit("overview-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_session(app: State<'_, App>, handle: AppHandle, name: String) -> CmdResult<()> {
+    let core = app.core.clone();
+    blocking(move || core.stop_session(&name)).await?;
+    let _ = handle.emit("overview-changed", ());
+    Ok(())
+}
+
+#[derive(Clone, Serialize)]
+struct PtyOutput {
+    id: u32,
+    /// base64（文字の途中で切れても壊れないように、バイト列のまま送る）
+    data: String,
+}
+
+#[tauri::command]
+async fn term_open(
+    app: State<'_, App>,
+    handle: AppHandle,
+    name: String,
+    cols: u16,
+    rows: u16,
+) -> CmdResult<u32> {
+    let core = app.core.clone();
+    let terms = app.terms.clone();
+    blocking(move || {
+        let (program, args, cwd) = core.attach_command(&name)?;
+        let h1 = handle.clone();
+        terms.open(
+            &program,
+            &args,
+            &cwd,
+            cols,
+            rows,
+            move |id, bytes| {
+                let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let _ = h1.emit("term-output", PtyOutput { id, data });
+            },
+            move |id| {
+                let _ = handle.emit("term-exit", id);
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+fn term_write(app: State<'_, App>, id: u32, data: String) -> CmdResult<()> {
+    app.terms.write(id, data.as_bytes()).map_err(err)
+}
+
+#[tauri::command]
+fn term_resize(app: State<'_, App>, id: u32, cols: u16, rows: u16) -> CmdResult<()> {
+    app.terms.resize(id, cols, rows).map_err(err)
+}
+
+#[tauri::command]
+fn term_close(app: State<'_, App>, id: u32) {
+    app.terms.close(id);
+}
+
+/// データディレクトリ。開発中は BANTO_DATA_DIR で、コンテナのランタイムからも同じパスで見える場所を指す。
+fn data_dir(handle: &AppHandle) -> anyhow::Result<PathBuf> {
+    if let Ok(d) = std::env::var("BANTO_DATA_DIR") {
+        return Ok(PathBuf::from(d));
+    }
+    Ok(handle.path().app_data_dir()?)
+}
+
+/// コンテナに渡す banto-mailbox（Linux 用）を、データディレクトリの bin に置く。
+/// 置き場所は BANTO_MAILBOX_BIN（開発中）か、アプリに同梱したもの。
+fn install_mailbox_bin(handle: &AppHandle, paths: &Paths) -> anyhow::Result<()> {
+    // 探す順: 環境変数 BANTO_MAILBOX_BIN → 実行ファイルと同じフォルダー → 同梱のリソース
+    let beside_exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("banto-mailbox")))
+        .filter(|p| p.is_file());
+    let src = match std::env::var("BANTO_MAILBOX_BIN") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => match beside_exe {
+            Some(p) => p,
+            None => handle.path().resolve(
+                "resources/banto-mailbox",
+                tauri::path::BaseDirectory::Resource,
+            )?,
+        },
+    };
+    if !src.exists() {
+        anyhow::bail!("banto-mailbox が見つからない（{}）", src.display());
+    }
+    let dest = paths.bin().join("banto-mailbox");
+    std::fs::copy(&src, &dest)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// banto 用の koya プロファイル（リポジトリの profiles/）。
+const PROFILES: &[(&str, &str)] = &[
+    (
+        "banto-manager",
+        include_str!("../../../profiles/banto-manager/Dockerfile"),
+    ),
+    (
+        "banto-dev",
+        include_str!("../../../profiles/banto-dev/Dockerfile"),
+    ),
+];
+
+/// koya のユーザー定義プロファイルの置き場所。
+fn koya_profiles_dir() -> anyhow::Result<PathBuf> {
+    Ok(match std::env::var("BANTO_KOYA_PROFILES") {
+        Ok(d) => PathBuf::from(d),
+        Err(_) if cfg!(windows) => PathBuf::from(std::env::var("APPDATA")?)
+            .join("koya")
+            .join("profiles-linux"),
+        Err(_) => match std::env::var("XDG_CONFIG_HOME") {
+            Ok(x) if !x.is_empty() => PathBuf::from(x),
+            _ => PathBuf::from(std::env::var("HOME")?).join(".config"),
+        }
+        .join("koya")
+        .join("profiles-linux"),
+    })
+}
+
+/// koya のユーザー定義プロファイルの置き場所に、banto 用のプロファイルを置く。
+/// 中身が同じなら書かない（koya は Dockerfile が変わるとビルドし直すため）。
+fn install_profiles() -> anyhow::Result<()> {
+    let dir = koya_profiles_dir()?;
+    for (name, text) in PROFILES {
+        let d = dir.join(name);
+        let f = d.join("Dockerfile");
+        // manager 用は、いつも banto の版に合わせる。ほかは無いときだけ置く（承認して書き換えた中身を戻さないため）
+        let keep_existing = *name != "banto-manager";
+        if f.exists() && keep_existing {
+            continue;
+        }
+        if std::fs::read_to_string(&f).ok().as_deref() == Some(*text) {
+            continue;
+        }
+        std::fs::create_dir_all(&d)?;
+        std::fs::write(&f, text)?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let paths = Paths {
+                data: data_dir(&handle)?,
+                koya_profiles: koya_profiles_dir().ok(),
+            };
+            paths.prepare()?;
+            if let Err(e) = install_mailbox_bin(&handle, &paths) {
+                eprintln!("banto: {e:#}");
+            }
+            if let Err(e) = install_profiles() {
+                eprintln!("banto: koya のプロファイルを置けない: {e:#}");
+            }
+            // 規則ファイルの作業種別のプロファイルも用意する（人が規則ファイルを直接書いた場合）
+            if let Ok(r) = banto_core::Rules::load(&paths.rules()) {
+                for w in &r.workers {
+                    if let Err(e) = paths.ensure_profile(&w.profile) {
+                        eprintln!("banto: プロファイル {} を置けない: {e:#}", w.profile);
+                    }
+                }
+            }
+            let core = Arc::new(Core::new(paths, Box::new(Koya::from_env()))?);
+            app.manage(App {
+                core: core.clone(),
+                terms: Arc::new(Terminals::default()),
+            });
+            // manager を自動で起動する（コンテナの用意に時間がかかるので、画面を止めないよう別のスレッドで）
+            {
+                let core = core.clone();
+                let handle = handle.clone();
+                std::thread::spawn(move || match core.ensure_manager() {
+                    Ok(true) => {
+                        let _ = handle.emit("overview-changed", ());
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("banto: manager を起動できない: {e:#}");
+                        core.note_error(&format!("manager を自動で起動できなかった: {e:#}"));
+                        let _ = handle.emit("overview-changed", ());
+                    }
+                });
+            }
+            // 配達係（1秒ごと）
+            std::thread::spawn(move || {
+                loop {
+                    let rep = core.tick();
+                    for a in &rep.alerts {
+                        let _ = handle
+                            .notification()
+                            .builder()
+                            .title(&a.title)
+                            .body(&a.body)
+                            .show();
+                    }
+                    if rep.changed {
+                        let _ = handle.emit("overview-changed", ());
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            overview,
+            setup,
+            save_setup,
+            chat_send,
+            set_manager_model,
+            archive_cards,
+            unarchive_card,
+            archived_cards,
+            card_history,
+            start_manager,
+            create_card,
+            move_card,
+            send_back,
+            approve,
+            reject,
+            stop_session,
+            term_open,
+            term_write,
+            term_resize,
+            term_close
+        ])
+        .run(tauri::generate_context!())
+        .expect("banto を起動できなかった");
+}

@@ -1,0 +1,113 @@
+//! banto-mailbox: 受け取り箱 MCP と hook の処理（設計書 4.4）。
+//!
+//! - `banto-mailbox mcp`  … stdio の MCP サーバー。Claude Code が起動する。
+//! - `banto-mailbox hook` … Claude Code の hook から呼ばれ、標準入力の JSON から status.json を書く。
+//! - `banto-mailbox prepare` … 管理アプリがセッションを作る前に呼ぶ。今のディレクトリについて、
+//!   Claude Code の初回の確認を済ませた印を ~/.claude.json に書く（prepare.rs）。
+//!
+//! 環境変数（mcp と hook）:
+//! - `BANTO_NAME` 自分の名前（manager・worker-1 など）
+//! - `BANTO_ROLE` manager か worker
+//! - `BANTO_BOX`  自分の受け取り箱のパス
+
+mod hook;
+mod mcp;
+mod prepare;
+mod tools;
+
+use std::io::{self, BufRead, Write};
+
+use anyhow::{Context, Result, bail};
+use banto_core::SessionBox;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Manager,
+    Worker,
+}
+
+#[derive(Debug, Clone)]
+pub struct Env {
+    pub name: String,
+    pub role: Role,
+    pub sbox: SessionBox,
+}
+
+impl Env {
+    fn from_env() -> Result<Env> {
+        let name = std::env::var("BANTO_NAME").context("環境変数 BANTO_NAME が無い")?;
+        let role = match std::env::var("BANTO_ROLE").as_deref() {
+            Ok("manager") => Role::Manager,
+            Ok("worker") => Role::Worker,
+            other => bail!("環境変数 BANTO_ROLE は manager か worker にする（{other:?}）"),
+        };
+        let root = std::env::var("BANTO_BOX").context("環境変数 BANTO_BOX が無い")?;
+        Ok(Env {
+            name,
+            role,
+            sbox: SessionBox::new(root),
+        })
+    }
+}
+
+fn main() {
+    let arg = std::env::args().nth(1);
+    let result = match arg.as_deref() {
+        Some("mcp") => run_mcp(),
+        Some("hook") => run_hook(),
+        Some("prepare") => run_prepare(),
+        Some("--version") => {
+            println!("banto-mailbox {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        _ => {
+            eprintln!("使い方: banto-mailbox mcp | banto-mailbox hook | banto-mailbox prepare");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("banto-mailbox: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run_mcp() -> Result<()> {
+    let env = Env::from_env()?;
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(resp) = mcp::handle_line(&env, &line) {
+            writeln!(stdout, "{resp}")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn run_hook() -> Result<()> {
+    let env = Env::from_env()?;
+    let mut input = String::new();
+    io::Read::read_to_string(&mut io::stdin(), &mut input)?;
+    hook::handle(&env, &input)
+}
+
+/// `prepare [フォルダー...]`。フォルダーが無ければ今のディレクトリについて、初回の確認を済ませた印を書く。
+fn run_prepare() -> Result<()> {
+    let home = std::env::var_os("HOME").context("環境変数 HOME が無い")?;
+    let dirs: Vec<String> = std::env::args().skip(2).collect();
+    if dirs.is_empty() {
+        let dir = std::env::current_dir().context("今のディレクトリが分からない")?;
+        let dir = dir
+            .to_str()
+            .context("今のディレクトリのパスが UTF-8 ではない")?;
+        return prepare::run(std::path::Path::new(&home), dir);
+    }
+    for d in &dirs {
+        prepare::run(std::path::Path::new(&home), d)?;
+    }
+    Ok(())
+}

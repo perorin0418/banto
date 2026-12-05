@@ -1,0 +1,399 @@
+//! 受け取り箱 MCP の道具（設計書 4.4）。
+//! 道具を役割で絞るのは使い勝手のため。守りは管理アプリの配達係が規則で行う。
+
+use anyhow::{Context, Result, anyhow, bail};
+use banto_core::{Column, Message, Request};
+use serde_json::{Value, json};
+
+use crate::{Env, Role};
+
+pub fn instructions(env: &Env) -> String {
+    match env.role {
+        Role::Manager => format!(
+            "あなたは {} です。ほかのセッションや管理アプリ（banto）とは、この MCP の道具でだけやり取りします。\
+             「受け取り箱を確認して」と言われたら read_inbox を呼んでください。\
+             from が master のメッセージは、主人（人）がチャットで書いたものです。主人への返事は send_message で to に master を指定します。",
+            env.name
+        ),
+        Role::Worker => format!(
+            "あなたは {} です。manager とは、この MCP の道具でだけやり取りします。\
+             「受け取り箱を確認して」と言われたら read_inbox を呼んでください。\
+             作業が終わったら send_message で manager に報告してください。",
+            env.name
+        ),
+    }
+}
+
+fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": props, "required": required }
+    })
+}
+
+fn columns() -> Vec<&'static str> {
+    Column::ALL
+        .iter()
+        .filter(|c| **c != Column::Done)
+        .map(|c| c.as_str())
+        .collect()
+}
+
+pub fn list(env: &Env) -> Vec<Value> {
+    let mut v = vec![
+        tool(
+            "send_message",
+            "メッセージを送る。宛先は manager・worker-N、または master（主人。管理アプリのチャットに出る。manager だけ）。配ってよいかは管理アプリが規則で決める。",
+            json!({
+                "to": { "type": "string", "description": "宛先のセッション名" },
+                "body": { "type": "string", "description": "本文" },
+                "card": { "type": "integer", "description": "関係するかんばんのカード番号" }
+            }),
+            &["to", "body"],
+        ),
+        tool(
+            "read_inbox",
+            "自分の受け取り箱に届いたメッセージを読む。読んだものは既読になり、次からは出てこない。",
+            json!({}),
+            &[],
+        ),
+    ];
+    if env.role == Role::Manager {
+        v.extend([
+            tool(
+                "request_start_worker",
+                "ワーカーの起動を管理アプリに依頼する。使えるプロファイルと作業ディレクトリは read_board の allowed.workers から選ぶ。規則の範囲外なら実行されず、人に判断を求める。結果は受け取り箱に届く。",
+                json!({
+                    "profile": { "type": "string", "description": "koya のプロファイル（read_board の allowed.workers[].profile）" },
+                    "workdir": { "type": "string", "description": "作業ディレクトリ（read_board の allowed.workers[].workdirs のどれか）" },
+                    "name": { "type": "string", "description": "セッション名。worker- で始まる英数字とハイフン" },
+                    "card": { "type": "integer", "description": "担当させるカード番号" },
+                    "instruction": { "type": "string", "description": "最初の指示" },
+                    "model": { "type": "string", "description": "ワーカーのモデル（例: sonnet、opus、haiku）。省略すると作業種別の既定（allowed.workers[].model）" },
+                    "extra_dirs": { "type": "array", "items": { "type": "string" }, "description": "作業ディレクトリのほかに、読むだけで見せるフォルダー。主人がチャットで見せたもの（read_board の shared_dirs）なら、そのまま起動する。ほかは主人の承認が要る" }
+                }),
+                &["profile", "workdir", "name", "instruction"],
+            ),
+            tool(
+                "request_stop_worker",
+                "ワーカーの停止を管理アプリに依頼する。",
+                json!({ "name": { "type": "string" } }),
+                &["name"],
+            ),
+            tool(
+                "request_cleanup",
+                "ワーカーのコンテナの削除を管理アプリに依頼する。中にセッションが残っていると実行されない。",
+                json!({ "profile": { "type": "string" }, "workdir": { "type": "string" } }),
+                &["profile", "workdir"],
+            ),
+            tool(
+                "card_create",
+                "かんばんにカードを起票する。",
+                json!({
+                    "title": { "type": "string" },
+                    "source": { "type": "string", "description": "依頼元（あなた・メール・Teams など）" },
+                    "column": { "type": "string", "enum": columns() }
+                }),
+                &["title"],
+            ),
+            tool(
+                "card_update",
+                "カードの列・担当・状況の一言を更新する。完了へは動かせない（閉じるのは人だけ）。",
+                json!({
+                    "card": { "type": "integer" },
+                    "column": { "type": "string", "enum": columns() },
+                    "assignee": { "type": "string" },
+                    "note": { "type": "string" }
+                }),
+                &["card"],
+            ),
+            tool(
+                "request_work_type",
+                "作業種別（ワーカーの種類: 名前・koya のプロファイル・作業ディレクトリ）の登録を管理アプリに依頼する。主人がチャットで承認したときだけ登録される。結果は受け取り箱に届く。",
+                json!({
+                    "name": { "type": "string", "description": "作業種別の名前（例: 開発、資料作成）" },
+                    "profile": { "type": "string", "description": "koya のプロファイル。英数字とハイフン（例: banto-dev、banto-docs）。永続ホームが分かれる" },
+                    "workdirs": { "type": "array", "items": { "type": "string" }, "description": "ワーカーに渡してよい作業ディレクトリ（主人が言ったとおりのパス）" },
+                    "skip_permissions": { "type": "boolean", "description": "確認なしで動かすか" },
+                    "reason": { "type": "string", "description": "登録したい理由（主人に見せる）" },
+                    "model": { "type": "string", "description": "この作業種別のワーカーの既定のモデル（例: sonnet、opus）。省略すると Claude Code の既定" }
+                }),
+                &["name", "profile", "workdirs"],
+            ),
+            tool(
+                "request_profile_change",
+                "作業種別のプロファイル（koya）の Dockerfile の書き換えを管理アプリに依頼する。今の中身は read_board の allowed.workers[].dockerfile にある。主人がチャットで承認したときだけ書き換わる。FROM localhost/koya/claude で始めること（Claude Code が入ったイメージにするため）。結果は受け取り箱に届く。",
+                json!({
+                    "profile": { "type": "string", "description": "作業種別のプロファイル（allowed.workers[].profile）" },
+                    "dockerfile": { "type": "string", "description": "新しい Dockerfile の全文" },
+                    "reason": { "type": "string", "description": "書き換えたい理由（主人に見せる。例: Python が要る）" }
+                }),
+                &["profile", "dockerfile"],
+            ),
+            tool(
+                "read_board",
+                "かんばんの今の写しを読む。カード・動いているワーカー・起動を依頼してよい組み合わせと上限（allowed）が入っている。",
+                json!({}),
+                &[],
+            ),
+        ]);
+    }
+    v
+}
+
+fn s<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|x| !x.is_empty())
+        .ok_or_else(|| anyhow!("{key} を指定してください"))
+}
+
+fn opt_s(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn opt_i(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(Value::as_i64)
+}
+
+fn opt_col(args: &Value) -> Result<Option<Column>> {
+    match args.get("column").and_then(Value::as_str) {
+        None => Ok(None),
+        Some(c) => match Column::parse(c) {
+            Some(Column::Done) => bail!("完了へは動かせません（閉じるのは人だけです）"),
+            Some(c) => Ok(Some(c)),
+            None => bail!("列 {c} はありません"),
+        },
+    }
+}
+
+fn manager_only(env: &Env, name: &str) -> Result<()> {
+    if env.role != Role::Manager {
+        bail!("{name} は manager だけが使えます");
+    }
+    Ok(())
+}
+
+pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
+    match name {
+        "send_message" => {
+            let m = Message::message(
+                &env.name,
+                s(args, "to")?,
+                s(args, "body")?,
+                opt_i(args, "card"),
+            );
+            env.sbox.put_outbox(&m)?;
+            Ok(format!(
+                "送りました（{}）。配ってよいかは管理アプリが決めます。",
+                m.id
+            ))
+        }
+        "read_inbox" => {
+            let items = env.sbox.take_inbox()?;
+            if items.is_empty() {
+                return Ok("新しいメッセージはありません。".into());
+            }
+            Ok(serde_json::to_string_pretty(&items)?)
+        }
+        "request_start_worker" => {
+            manager_only(env, name)?;
+            request(
+                env,
+                Request::StartWorker {
+                    profile: s(args, "profile")?.into(),
+                    workdir: s(args, "workdir")?.into(),
+                    name: s(args, "name")?.into(),
+                    card: opt_i(args, "card"),
+                    instruction: s(args, "instruction")?.into(),
+                    model: opt_s(args, "model").filter(|m| !m.is_empty()),
+                    extra_dirs: args
+                        .get("extra_dirs")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .filter(|d| !d.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                },
+            )
+        }
+        "request_stop_worker" => {
+            manager_only(env, name)?;
+            request(
+                env,
+                Request::StopWorker {
+                    name: s(args, "name")?.into(),
+                },
+            )
+        }
+        "request_cleanup" => {
+            manager_only(env, name)?;
+            request(
+                env,
+                Request::Cleanup {
+                    profile: s(args, "profile")?.into(),
+                    workdir: s(args, "workdir")?.into(),
+                },
+            )
+        }
+        "card_create" => {
+            manager_only(env, name)?;
+            request(
+                env,
+                Request::CardCreate {
+                    title: s(args, "title")?.into(),
+                    source: opt_s(args, "source"),
+                    column: opt_col(args)?,
+                },
+            )
+        }
+        "card_update" => {
+            manager_only(env, name)?;
+            let card = opt_i(args, "card").ok_or_else(|| anyhow!("card を指定してください"))?;
+            request(
+                env,
+                Request::CardUpdate {
+                    card,
+                    column: opt_col(args)?,
+                    assignee: opt_s(args, "assignee"),
+                    note: opt_s(args, "note"),
+                },
+            )
+        }
+        "request_work_type" => {
+            manager_only(env, name)?;
+            let workdirs: Vec<String> = args
+                .get("workdirs")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if workdirs.is_empty() {
+                bail!("workdirs を指定してください");
+            }
+            request(
+                env,
+                Request::AddWorkType {
+                    name: s(args, "name")?.into(),
+                    profile: s(args, "profile")?.into(),
+                    workdirs,
+                    skip_permissions: args
+                        .get("skip_permissions")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    reason: opt_s(args, "reason"),
+                    model: opt_s(args, "model").filter(|m| !m.is_empty()),
+                },
+            )
+        }
+        "request_profile_change" => {
+            manager_only(env, name)?;
+            request(
+                env,
+                Request::ChangeProfile {
+                    profile: s(args, "profile")?.into(),
+                    dockerfile: s(args, "dockerfile")?.into(),
+                    reason: opt_s(args, "reason"),
+                },
+            )
+        }
+        "read_board" => {
+            manager_only(env, name)?;
+            let p = env.sbox.board_path();
+            std::fs::read_to_string(&p)
+                .with_context(|| "かんばんの写しがまだありません".to_string())
+        }
+        _ => bail!("道具 {name} はありません"),
+    }
+}
+
+fn request(env: &Env, r: Request) -> Result<String> {
+    let m = Message::request(&env.name, r);
+    env.sbox.put_outbox(&m)?;
+    Ok(format!(
+        "依頼を出しました（{}）。結果は受け取り箱に届きます。",
+        m.id
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use banto_core::SessionBox;
+
+    fn env(role: Role) -> (tempfile::TempDir, Env) {
+        let d = tempfile::tempdir().unwrap();
+        let sbox = SessionBox::new(d.path().join("x"));
+        sbox.create().unwrap();
+        (
+            d,
+            Env {
+                name: "manager".into(),
+                role,
+                sbox,
+            },
+        )
+    }
+
+    #[test]
+    fn worker_cannot_request() {
+        let (_d, e) = env(Role::Worker);
+        assert!(call(&e, "request_stop_worker", &json!({"name":"worker-1"})).is_err());
+        assert!(e.sbox.list_outbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn manager_cannot_close_card() {
+        let (_d, e) = env(Role::Manager);
+        assert!(call(&e, "card_update", &json!({"card":1,"column":"done"})).is_err());
+        call(
+            &e,
+            "card_update",
+            &json!({"card":1,"column":"review","note":"まとめた"}),
+        )
+        .unwrap();
+        let out = e.sbox.list_outbox().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].1.request,
+            Some(Request::CardUpdate {
+                card: 1,
+                column: Some(Column::Review),
+                assignee: None,
+                note: Some("まとめた".into())
+            })
+        );
+    }
+
+    #[test]
+    fn read_inbox_marks_read() {
+        let (_d, e) = env(Role::Worker);
+        assert!(
+            call(&e, "read_inbox", &json!({}))
+                .unwrap()
+                .contains("ありません")
+        );
+        e.sbox
+            .put_inbox(&Message::message("manager", "manager", "やって", Some(1)))
+            .unwrap();
+        assert!(
+            call(&e, "read_inbox", &json!({}))
+                .unwrap()
+                .contains("やって")
+        );
+        assert!(
+            call(&e, "read_inbox", &json!({}))
+                .unwrap()
+                .contains("ありません")
+        );
+    }
+}

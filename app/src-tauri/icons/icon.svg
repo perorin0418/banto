@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- banto のアイコン: 店先の暖簾（のれん）に、そろばん玉の紋。番頭が店を預かる印。 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b3a9e"/>
+      <stop offset="1" stop-color="#141c52"/>
+    </linearGradient>
+    <clipPath id="panels">
+      <rect x="196" y="300" width="198" height="480" rx="28"/>
+      <rect x="413" y="300" width="198" height="480" rx="28"/>
+      <rect x="630" y="300" width="198" height="480" rx="28"/>
+    </clipPath>
+  </defs>
+  <rect width="1024" height="1024" rx="232" fill="url(#bg)"/>
+  <!-- 乳（布を竿に掛ける輪） -->
+  <rect x="230" y="214" width="30" height="100" rx="12" fill="#e4dac6"/>
+  <rect x="330" y="214" width="30" height="100" rx="12" fill="#e4dac6"/>
+  <rect x="447" y="214" width="30" height="100" rx="12" fill="#e4dac6"/>
+  <rect x="547" y="214" width="30" height="100" rx="12" fill="#e4dac6"/>
+  <rect x="664" y="214" width="30" height="100" rx="12" fill="#e4dac6"/>
+  <rect x="764" y="214" width="30" height="100" rx="12" fill="#e4dac6"/>
+  <!-- 竿 -->
+  <rect x="168" y="236" width="688" height="44" rx="22" fill="#f0b95a"/>
+  <!-- 暖簾の3枚と紋（紋は布ごとに切れる） -->
+  <g clip-path="url(#panels)">
+    <rect x="150" y="280" width="724" height="520" fill="#f6f1e7"/>
+    <circle cx="512" cy="530" r="150" fill="none" stroke="#2b3a9e" stroke-width="40"/>
+    <polygon points="402,530 512,462 622,530 512,598" fill="#2b3a9e"/>
+  </g>
+</svg>
