@@ -62,12 +62,15 @@ fn main() {
         Some("mcp") => run_mcp(),
         Some("hook") => run_hook(),
         Some("prepare") => run_prepare(),
+        Some("last-conversation") => run_last_conversation(),
         Some("--version") => {
             println!("banto-agent {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         _ => {
-            eprintln!("使い方: banto-agent mcp | banto-agent hook | banto-agent prepare");
+            eprintln!(
+                "使い方: banto-agent mcp | banto-agent hook | banto-agent prepare | banto-agent last-conversation"
+            );
             std::process::exit(2);
         }
     };
@@ -99,6 +102,28 @@ fn run_hook() -> Result<()> {
     let mut input = String::new();
     io::Read::read_to_string(&mut io::stdin(), &mut input)?;
     hook::handle(&env, &input)
+}
+
+/// `last-conversation [フォルダー]`。そのフォルダー（無ければ今のディレクトリ）での最後の Claude Code の会話の番号を
+/// 出す。無ければ終了コード 1。管理アプリが manager を前の会話の続き（`claude --resume <番号>`）で起動するのに使う
+/// （`claude --continue` は、会話が無いと「No conversation found to continue」で終わってしまうため）。
+fn run_last_conversation() -> Result<()> {
+    let home = std::env::var_os("HOME").context("環境変数 HOME が無い")?;
+    let dir = match std::env::args().nth(2) {
+        Some(d) => d,
+        None => std::env::current_dir()
+            .context("今のディレクトリが分からない")?
+            .to_str()
+            .context("今のディレクトリのパスが UTF-8 ではない")?
+            .to_string(),
+    };
+    match prepare::last_conversation(std::path::Path::new(&home), &dir) {
+        Some(id) => {
+            println!("{id}");
+            Ok(())
+        }
+        None => std::process::exit(1),
+    }
 }
 
 /// `prepare [フォルダー...]`。フォルダーが無ければ今のディレクトリについて、初回の確認を済ませた印を書く。

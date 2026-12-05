@@ -83,7 +83,8 @@ pub trait Runtime: Send + Sync {
     /// 準備が終わったあとのコンテナを探す（受け取り箱が付いているかも確かめる）。
     fn prepared_container(&self, spec: &ContainerSpec) -> Result<String>;
     /// コンテナの中で、作業ディレクトリをカレントにしてコマンドを実行する。
-    fn exec(&self, container: &str, command: &[String]) -> Result<()>;
+    /// コンテナの中でコマンドを動かし、標準出力を返す。終了コードが 0 でなければ Err。
+    fn exec(&self, container: &str, command: &[String]) -> Result<String>;
     /// コンテナの中に、切り離した tmux のセッションを作る。`start_dir` があれば、そこで動かす。
     /// 秘密の値（トークン）はコマンドに入れないこと。tmux のサーバーは、最初に起動したときの引数をコマンドラインに持ち続ける。
     fn start_session(
@@ -233,11 +234,10 @@ impl Runtime for Koya {
         Ok(name)
     }
 
-    fn exec(&self, container: &str, command: &[String]) -> Result<()> {
+    fn exec(&self, container: &str, command: &[String]) -> Result<String> {
         let mut all: Vec<&str> = vec!["exec", container];
         all.extend(command.iter().map(String::as_str));
-        self.docker(&all)?;
-        Ok(())
+        self.docker(&all)
     }
 
     fn start_session(

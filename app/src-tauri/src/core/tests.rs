@@ -12,6 +12,10 @@ struct Fake {
     need_prep: Arc<Mutex<bool>>,
     /// 最後に始めた準備
     prep: Arc<Mutex<Option<Arc<FakePrep>>>>,
+    /// コンテナの中の最後の会話の番号（banto-agent last-conversation の答え。無ければ会話なし）
+    last_conversation: Arc<Mutex<Option<String>>>,
+    /// コンテナの中の claude --version の答え
+    claude_version: Arc<Mutex<Option<String>>>,
 }
 
 impl Fake {
@@ -73,12 +77,29 @@ impl Runtime for Fake {
     fn prepared_container(&self, spec: &ContainerSpec) -> Result<String> {
         self.record_container(spec)
     }
-    fn exec(&self, container: &str, command: &[String]) -> Result<()> {
+    fn exec(&self, container: &str, command: &[String]) -> Result<String> {
         self.calls
             .lock()
             .unwrap()
             .push(format!("exec {container} {}", command.join(" ")));
-        Ok(())
+        if command.iter().any(|c| c == "last-conversation") {
+            return self
+                .last_conversation
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|id| format!("{id}\n"))
+                .context("会話が無い");
+        }
+        if command.iter().any(|c| c == "--version") {
+            return Ok(self
+                .claude_version
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "2.1.332 (Claude Code)\n".into()));
+        }
+        Ok(String::new())
     }
     fn start_session(
         &self,
@@ -215,8 +236,15 @@ fn manager_starts_read_only_with_prompt() {
         calls[1],
         "exec c-banto-manager /banto-bin/banto-agent prepare"
     );
-    assert!(calls[2].contains("--append-system-prompt-file /banto/manager/prompt.md"));
-    assert!(!calls[2].contains("--dangerously-skip-permissions"));
+    // 前の会話が無ければ、新しい会話で起動する
+    assert_eq!(
+        calls[2],
+        "exec c-banto-manager /banto-bin/banto-agent last-conversation"
+    );
+    let start = calls.iter().find(|c| c.starts_with("start ")).unwrap();
+    assert!(start.contains("--append-system-prompt-file /banto/manager/prompt.md"));
+    assert!(!start.contains("--dangerously-skip-permissions"));
+    assert!(!start.contains("--resume"));
     let root = t.sbox("manager").root().to_path_buf();
     assert!(root.join("mcp.json").exists());
     let settings = fs::read_to_string(root.join("settings.json")).unwrap();
@@ -229,7 +257,7 @@ fn token_file_is_passed_as_secret() {
     let t = setup("");
     t.core.start_manager().unwrap();
     // トークンが無いと、渡さずにログに残す
-    assert!(t.fake.calls()[2].starts_with("start c-banto-manager manager env "));
+    assert!(t.fake.calls()[3].starts_with("start c-banto-manager manager env "));
     assert!(!t.sbox("manager").root().join(".secrets").exists());
     t.core.stop_session("manager").unwrap();
     fs::write(t.core.paths.token(), "  tok-123\n").unwrap();
@@ -2188,4 +2216,74 @@ fn settings_change_rejected() {
             .iter()
             .any(|c| c.text.contains("設定の変更を却下しました: まだいい"))
     );
+}
+
+#[test]
+fn manager_restarts_in_previous_conversation() {
+    let t = setup("");
+    let starts = || -> Vec<String> {
+        t.fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("start c-banto-manager manager"))
+            .collect()
+    };
+    let restart = || {
+        if t.core
+            .overview()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.name == "manager")
+        {
+            t.core.stop_session("manager").unwrap();
+        }
+        t.core.start_manager().unwrap();
+    };
+    t.core.start_manager().unwrap();
+    // 前の会話があれば、その続きで、今の指示文で作り直させて起動する
+    *t.fake.last_conversation.lock().unwrap() = Some("0b6c-4f1e-aaaa".into());
+    restart();
+    let s = starts().pop().unwrap();
+    assert!(
+        s.contains("--resume 0b6c-4f1e-aaaa --system-prompt-snapshot off 受け取り箱を確認して"),
+        "{s}"
+    );
+    assert!(t.core.overview().unwrap().log.iter().any(|l| {
+        l.text
+            .contains("前の会話（0b6c-4f1e-aaaa）の続きで起動する")
+    }));
+    // 古い Claude Code では、指示文の作り直しの指定を付けない（知らない指定で落ちるため）
+    *t.fake.claude_version.lock().unwrap() = Some("2.1.200 (Claude Code)".into());
+    restart();
+    let s = starts().pop().unwrap();
+    assert!(
+        s.contains("--resume 0b6c-4f1e-aaaa 受け取り箱を確認して"),
+        "{s}"
+    );
+    assert!(!s.contains("--system-prompt-snapshot"));
+    // 番号に変な文字があれば、続きにしない
+    *t.fake.last_conversation.lock().unwrap() = Some("x; rm -rf /".into());
+    restart();
+    assert!(!starts().pop().unwrap().contains("--resume"));
+    // ワーカーは、いつも新しい会話
+    *t.fake.last_conversation.lock().unwrap() = Some("abc".into());
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    let w = t
+        .fake
+        .calls()
+        .into_iter()
+        .find(|c| c.starts_with("start ") && c.contains("worker-1"))
+        .unwrap();
+    assert!(!w.contains("--resume"));
+}
+
+#[test]
+fn snapshot_flag_versions() {
+    assert!(super::snapshot_flag_supported("2.1.332 (Claude Code)"));
+    assert!(super::snapshot_flag_supported("2.1.257"));
+    assert!(!super::snapshot_flag_supported("2.1.256 (Claude Code)"));
+    assert!(super::snapshot_flag_supported("3.0.0"));
+    assert!(!super::snapshot_flag_supported("abc"));
 }

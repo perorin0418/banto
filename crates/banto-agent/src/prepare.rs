@@ -50,6 +50,32 @@ pub fn apply(config: &mut Value, workdir: &str) -> Result<bool> {
     Ok(changed)
 }
 
+/// Claude Code が会話の記録を置くフォルダーの名前（パスの英数字でない文字を、1文字ずつ - にしたもの）。
+/// 例: `/unc/srv/共有_資料` → `-unc-srv------`（2026-12-05、Claude Code 2.1.332 の実物で確かめた）。
+pub fn project_dir_name(dir: &str) -> String {
+    dir.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// `dir` での最後の会話の番号（~/.claude/projects/<名前>/<番号>.jsonl のうち、最後に書かれたもの）。無ければ None。
+pub fn last_conversation(home: &Path, dir: &str) -> Option<String> {
+    let d = home
+        .join(".claude")
+        .join("projects")
+        .join(project_dir_name(dir.trim_end_matches('/')));
+    std::fs::read_dir(d)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            (m.is_file() && m.len() > 0).then_some((m.modified().ok()?, e.path()))
+        })
+        .max_by_key(|(t, _)| *t)
+        .and_then(|(_, p)| Some(p.file_stem()?.to_str()?.to_string()))
+}
+
 pub fn run(home: &Path, workdir: &str) -> Result<()> {
     let path = home.join(".claude.json");
     let mut config = match std::fs::read_to_string(&path) {
@@ -68,6 +94,35 @@ pub fn run(home: &Path, workdir: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_dir() {
+        assert_eq!(
+            project_dir_name("/unc/fileserver/A01_会議/B200_資料作成"),
+            "-unc-fileserver-A01----B200-----"
+        );
+        assert_eq!(
+            project_dir_name("/c/Users/x/AppData/Roaming/banto/manager-workdir"),
+            "-c-Users-x-AppData-Roaming-banto-manager-workdir"
+        );
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(last_conversation(home.path(), "/w/a"), None);
+        let d = home.path().join(".claude/projects/-w-a");
+        std::fs::create_dir_all(d.join("memory")).unwrap();
+        std::fs::write(d.join("x.jsonl"), "").unwrap();
+        assert_eq!(
+            last_conversation(home.path(), "/w/a"),
+            None,
+            "空の記録は数えない"
+        );
+        std::fs::write(d.join("old.jsonl"), "{}\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(d.join("new.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            last_conversation(home.path(), "/w/a/").as_deref(),
+            Some("new")
+        );
+    }
 
     #[test]
     fn fresh_home() {

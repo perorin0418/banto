@@ -646,7 +646,25 @@ impl Core {
             prepare.push(d.clone());
         }
         self.runtime.exec(&container, &prepare)?;
-        let mut cmd = session_command(name, role, l.skip_permissions, l.model.as_deref());
+        // manager は、前の会話があれば、その続きで起動する（起動し直しても、主人とのやり取りの流れを失わないため）
+        let resume = if role == "manager" {
+            self.manager_resume(&container)
+        } else {
+            None
+        };
+        if let Some(r) = &resume {
+            db.log(&format!(
+                "manager を前の会話（{}）の続きで起動する",
+                r.session
+            ))?;
+        }
+        let mut cmd = session_command(
+            name,
+            role,
+            l.skip_permissions,
+            l.model.as_deref(),
+            resume.as_ref(),
+        );
         // トークンは、受け取り箱の .secrets（その場で消す）から読ませる。
         // コマンドの引数に入れると、コンテナの中のプロセス一覧（tmux のサーバーのコマンドライン）に残るため。
         let secrets = sbox.root().join(SECRETS_FILE);
@@ -1310,6 +1328,34 @@ impl Core {
             db.add_chat(APP_NAME, "manager のコンテナを準備しています")?;
         }
         Ok(true)
+    }
+
+    /// manager の前の会話（あれば）。コンテナの中の banto-agent に、作業ディレクトリでの最後の会話の番号を聞く。
+    fn manager_resume(&self, container: &str) -> Option<Resume> {
+        let out = self
+            .runtime
+            .exec(
+                container,
+                &[self.paths.agent_bin.clone(), "last-conversation".into()],
+            )
+            .ok()?;
+        let session = out.trim().to_string();
+        // 会話の番号は英数字とハイフンだけ（コマンドの引数に入れるので確かめる）
+        if session.is_empty()
+            || !session
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+        let fresh_prompt = self
+            .runtime
+            .exec(container, &["claude".into(), "--version".into()])
+            .is_ok_and(|v| snapshot_flag_supported(&v));
+        Some(Resume {
+            session,
+            fresh_prompt,
+        })
     }
 
     /// 動いている manager の指示文が、今の版と違えば（banto を更新した）、新しい指示文を受け取り箱に届ける。
@@ -2956,11 +3002,33 @@ fn is_unc(p: &str) -> bool {
 }
 
 /// tmux の中で動かすコマンド（設計書 4.6）。
+/// 前の会話の続きで起動するときの指定。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resume {
+    /// 会話の番号（claude --resume に渡す）
+    pub session: String,
+    /// 指示文を、記録したものではなく今のもので作り直させるか（claude --system-prompt-snapshot off。2.1.257 から）
+    pub fresh_prompt: bool,
+}
+
+/// `--system-prompt-snapshot` が使える Claude Code の版か（2.1.257 から）。
+fn snapshot_flag_supported(version: &str) -> bool {
+    let v: Vec<u64> = version
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map(|x| x.parse().unwrap_or(0))
+        .collect();
+    v.len() >= 3 && (v[0], v[1], v[2]) >= (2, 1, 257)
+}
+
 pub fn session_command(
     name: &str,
     role: &str,
     skip_permissions: bool,
     model: Option<&str>,
+    resume: Option<&Resume>,
 ) -> Vec<String> {
     let b = format!("/banto/{name}");
     let mut v: Vec<String> = vec![
@@ -2984,6 +3052,15 @@ pub fn session_command(
     // manager には役割の指示、ワーカーには役割・共通の指示・作業種別の覚え書き
     v.push("--append-system-prompt-file".into());
     v.push(format!("{b}/prompt.md"));
+    if let Some(r) = resume {
+        v.push("--resume".into());
+        v.push(r.session.clone());
+        // 続きの会話では、最初に記録した指示文が使われる。今の指示文（と道具の説明）で作り直させる
+        if r.fresh_prompt {
+            v.push("--system-prompt-snapshot".into());
+            v.push("off".into());
+        }
+    }
     v.push("受け取り箱を確認して".into());
     v
 }
