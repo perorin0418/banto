@@ -110,6 +110,19 @@ pub trait Runtime: Send + Sync {
 
 const TMUX_CONF: &str = "/etc/koya/tmux.conf";
 
+/// `tmux has-session` の失敗が、セッション（かコンテナ）が無いことによるものか。
+fn session_gone(stderr: &str) -> bool {
+    let e = stderr.to_ascii_lowercase();
+    [
+        "can't find session",
+        "no server running",
+        "no such container",
+        "is not running",
+    ]
+    .iter()
+    .any(|k| e.contains(k))
+}
+
 pub struct Koya {
     pub koya: String,
     pub docker: String,
@@ -258,7 +271,16 @@ impl Runtime for Koya {
             ])
             .output()
             .context("docker を実行できない")?;
-        Ok(out.status.success())
+        if out.status.success() {
+            return Ok(true);
+        }
+        // 「無い」と言い切れるときだけ false。docker が一時的に答えないなどの失敗は、終わったとみなさない（エラーにする）
+        let err = String::from_utf8_lossy(&out.stderr);
+        if session_gone(&err) {
+            Ok(false)
+        } else {
+            bail!("tmux のセッションを確かめられない: {}", err.trim())
+        }
     }
 
     fn kill_session(&self, container: &str, name: &str) -> Result<()> {
@@ -349,6 +371,24 @@ pub fn same_path(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_gone() {
+        assert!(super::session_gone("can't find session: manager\n"));
+        assert!(super::session_gone(
+            "no server running on /tmp/tmux-1000/default"
+        ));
+        assert!(super::session_gone(
+            "Error response from daemon: No such container: x"
+        ));
+        assert!(super::session_gone(
+            "Error response from daemon: container abc is not running"
+        ));
+        assert!(!super::session_gone(
+            "error during connect: Get \"http://...\": EOF"
+        ));
+        assert!(!super::session_gone(""));
+    }
+
     #[test]
     fn container_paths() {
         assert_eq!(super::container_path(r"D:\work\a b\"), "/d/work/a b");

@@ -86,6 +86,11 @@ impl Paths {
 
     /// コンテナに見せてよいフォルダーか。無いフォルダー、データディレクトリ（トークン・規則ファイル）に重なるフォルダーは不可。
     pub fn check_shareable(&self, dir: &str) -> Result<()> {
+        if is_unc(dir) {
+            bail!(
+                "ネットワーク上のフォルダー {dir} は、追加では見せられません（koya が追加のマウントでネットワーク上のパスを扱えないため）。作業種別の作業ディレクトリにするか、手元にコピーしたものを見せてください"
+            );
+        }
         let p = Path::new(dir);
         if !p.is_dir() {
             bail!("フォルダー {dir} がありません");
@@ -1019,16 +1024,27 @@ impl Core {
         if mem.pending.contains_key("manager") {
             return Ok(false);
         }
-        if let Some(s) = db.session("manager")?.filter(|s| s.ended_at.is_none()) {
-            if self
+        if let Some(s) = db.session("manager")? {
+            // 確かめられないとき（docker が一時的に答えないなど）は、動いているものとして新しく起動しない
+            let alive = self
                 .runtime
                 .has_session(&s.container, "manager")
-                .unwrap_or(false)
-            {
-                return Ok(false);
+                .unwrap_or(true);
+            match (s.ended_at.is_none(), alive) {
+                (true, true) => return Ok(false),
+                (true, false) => {
+                    db.end_session("manager")?;
+                    db.log("manager のセッションが無くなっていたので、終了として扱った")?;
+                }
+                // 終わったと記録したのに、実は動いていた（確かめるのに一時的に失敗したなど）。そのまま使う
+                (false, true) => {
+                    db.reopen_session("manager")?;
+                    SessionBox::new(&s.box_dir).write_status(&Status::now(State::Idle, None))?;
+                    db.log("manager は動いていたので、そのまま使う")?;
+                    return Ok(false);
+                }
+                (false, false) => {}
             }
-            db.end_session("manager")?;
-            db.log("manager のセッションが無くなっていたので、終了として扱った")?;
         }
         if self.paths.read_token()?.is_none() {
             db.log("トークンが無いので、manager を自動では起動しなかった")?;
@@ -1086,6 +1102,16 @@ impl Core {
         extra_dirs: &[String],
         requester: Option<&str>,
     ) -> Result<Begun> {
+        // 承認を経た依頼でも、ネットワーク上のフォルダーは追加で渡せない（コンテナを作る前に止める）
+        if let Some(d) = extra_dirs.iter().find(|d| is_unc(d)) {
+            self.paths.check_shareable(d)?;
+        }
+        // 追加のフォルダーがあると作業ディレクトリも -v で渡すので、作業ディレクトリがネットワーク上だと渡せない
+        if !extra_dirs.is_empty() && is_unc(workdir) {
+            bail!(
+                "作業ディレクトリ {workdir} がネットワーク上にあるので、追加のフォルダーは見せられません（koya が追加のマウントでネットワーク上のパスを扱えないため）。追加のフォルダーなしで頼み直すか、見せたいものを作業ディレクトリの中に置いてください"
+            );
+        }
         let begun = self.start_session(
             db,
             mem,
@@ -2408,6 +2434,11 @@ impl Core {
                 .and_then(|r| r.manager.model),
         })
     }
+}
+
+/// ネットワーク上のパス（\\server\share\... か //server/share/...）か。
+fn is_unc(p: &str) -> bool {
+    p.starts_with("\\\\") || p.starts_with("//")
 }
 
 /// tmux の中で動かすコマンド（設計書 4.6）。

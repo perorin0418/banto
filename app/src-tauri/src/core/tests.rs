@@ -912,6 +912,67 @@ fn ensure_manager_on_app_start() {
         ov.sessions.iter().filter(|s| s.name == "manager").count(),
         1
     );
+    // 一時的に見つからず終了と記録しても、実は動いていれば、新しく起動せずにそのまま使う
+    t.fake.sessions.lock().unwrap().remove("manager");
+    for _ in 0..LIVENESS_EVERY * 2 {
+        t.core.tick();
+    }
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .sessions
+            .iter()
+            .all(|s| s.name != "manager")
+    );
+    t.fake.sessions.lock().unwrap().insert("manager".into());
+    assert!(!t.core.ensure_manager().unwrap());
+    assert_eq!(
+        t.fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("start c-banto-manager manager"))
+            .count(),
+        2
+    );
+    t.core.tick();
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.name == "manager")
+    );
+}
+
+#[test]
+fn network_folder_is_not_shared_as_extra() {
+    let t = setup("");
+    let e = t
+        .core
+        .chat_send("見て", &[r"\\server\share\会議".into()])
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("ネットワーク上のフォルダー"));
+    assert!(
+        t.core
+            .chat_send("見て", &["//server/share".into()])
+            .is_err()
+    );
+    // manager が頼んでも、コンテナを作る前に断る
+    t.core.start_manager().unwrap();
+    let mut m = t.start_req("worker-1", None);
+    if let Some(Request::StartWorker { extra_dirs, .. }) = &mut m.request {
+        extra_dirs.push(r"\\server\share".into());
+    }
+    t.send("manager", m);
+    t.core.tick();
+    assert!(!t.fake.calls().iter().any(|c| c.contains("worker-1")));
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|x| x.contains("ネットワーク上のフォルダー"))
+    );
 }
 
 #[test]

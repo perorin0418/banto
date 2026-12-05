@@ -354,6 +354,15 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// 終わったとしたセッションを、動いているものに戻す（実は動いていたとき）。
+    pub fn reopen_session(&self, name: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET ended_at = NULL WHERE name = ?1",
+            params![name],
+        )?;
+        Ok(())
+    }
+
     pub fn end_session(&self, name: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET ended_at = ?2 WHERE name = ?1 AND ended_at IS NULL",
