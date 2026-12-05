@@ -104,6 +104,9 @@ code { font-size: 12px; word-break: break-all; }
 
 .banner { padding: 8px 16px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
 .banner.error { background: var(--alert-bg); color: var(--alert); cursor: pointer; }
+.banner.update { display: flex; align-items: center; gap: 10px; background: var(--surface-2); color: var(--text); border-bottom: 1px solid var(--accent); }
+.update-info { margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.update-actions { display: flex; gap: 8px; margin-top: 8px; }
 .banner.warn { display: flex; align-items: center; gap: 10px; background: var(--alert-bg); color: var(--alert); }
 .path-row { display: flex; gap: 6px; margin-bottom: 6px; }
 .path-row input { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }

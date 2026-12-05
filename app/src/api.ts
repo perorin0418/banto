@@ -65,6 +65,17 @@ export interface ChatEntry {
   text: string;
 }
 
+/** 自動アップデートの状態。 */
+export interface UpdateState {
+  current: string;
+  latest: string | null;
+  status: "idle" | "checking" | "up_to_date" | "downloading" | "ready" | "error" | "unsupported";
+  message: string | null;
+  url: string | null;
+  can_apply: boolean;
+  checked_at: string | null;
+}
+
 export interface WorkType {
   name: string;
   profile: string;
@@ -98,6 +109,10 @@ export const api = {
   saveSetup: (input: SetupInput) => invoke<void>("save_setup", { input }),
   /** dirs: ワーカーに読むだけで見せてよいフォルダー（あなたが添えたもの） */
   chatSend: (text: string, dirs: string[] = []) => invoke<void>("chat_send", { text, dirs }),
+  updateState: () => invoke<UpdateState>("update_state"),
+  updateCheck: () => invoke<UpdateState>("update_check"),
+  /** 準備した更新を入れ替えて、起動し直す */
+  updateApply: () => invoke<void>("update_apply"),
   setManagerModel: (model: string | null) => invoke<void>("set_manager_model", { model }),
   /** 完了したカードをアーカイブする。空の配列なら、完了の列をすべて。 */
   archiveCards: (cards: number[]) => invoke<number>("archive_cards", { cards }),
@@ -119,6 +134,8 @@ export const api = {
 
 /** モデルの候補（Claude Code の --model に渡す名前）。ここに無い名前も書ける。 */
 export const MODEL_SUGGESTIONS = ["opus", "sonnet", "haiku", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+
+export const onUpdateChanged = (f: () => void): Promise<UnlistenFn> => listen("update-changed", f);
 
 export const onOverviewChanged = (f: () => void): Promise<UnlistenFn> => listen("overview-changed", f);
 export const onTermOutput = (f: (p: { id: number; data: string }) => void): Promise<UnlistenFn> =>

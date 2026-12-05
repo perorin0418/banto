@@ -4,6 +4,7 @@ mod core;
 mod db;
 mod pty;
 mod runtime;
+mod updater;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use crate::runtime::Koya;
 struct App {
     core: Arc<Core>,
     terms: Arc<Terminals>,
+    updater: Arc<updater::Updater>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -110,6 +112,35 @@ async fn set_manager_model(
     let r = blocking(move || core.set_manager_model(model)).await;
     let _ = handle.emit("overview-changed", ());
     r
+}
+
+#[tauri::command]
+fn update_state(app: State<'_, App>) -> updater::UpdateState {
+    app.updater.state()
+}
+
+#[tauri::command]
+async fn update_check(app: State<'_, App>, handle: AppHandle) -> CmdResult<updater::UpdateState> {
+    let u = app.updater.clone();
+    let _ = blocking({
+        let u = u.clone();
+        move || u.check_and_prepare()
+    })
+    .await;
+    let _ = handle.emit("update-changed", ());
+    Ok(u.state())
+}
+
+/// 準備した更新を入れ替えて、新しい exe を起動し、このアプリを終える。
+#[tauri::command]
+async fn update_apply(app: State<'_, App>, handle: AppHandle) -> CmdResult<()> {
+    let u = app.updater.clone();
+    let exe = blocking(move || u.apply()).await?;
+    std::process::Command::new(exe)
+        .spawn()
+        .map_err(|e| format!("新しい banto を起動できない: {e}"))?;
+    handle.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -344,6 +375,34 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle().clone();
+            // 自動アップデート: 前回準備した更新があれば、ここで入れ替えて起動し直す
+            let updater = Arc::new(updater::Updater::new(
+                &app.package_info().version.to_string(),
+            ));
+            match updater.on_start() {
+                Ok(true) => {
+                    if let Some(exe) = std::env::current_exe().ok()
+                        && std::process::Command::new(exe).spawn().is_ok()
+                    {
+                        std::process::exit(0);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("banto: 更新を入れ替えられない: {e:#}"),
+            }
+            // 起動から少し待って確かめ、その後は6時間ごと
+            {
+                let updater = updater.clone();
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(20));
+                    loop {
+                        let _ = updater.check_and_prepare();
+                        let _ = handle.emit("update-changed", ());
+                        std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+                    }
+                });
+            }
             let paths = Paths {
                 data: data_dir(&handle)?,
                 koya_profiles: koya_profiles_dir().ok(),
@@ -367,6 +426,7 @@ pub fn run() {
             app.manage(App {
                 core: core.clone(),
                 terms: Arc::new(Terminals::default()),
+                updater,
             });
             // manager を自動で起動する（コンテナの用意に時間がかかるので、画面を止めないよう別のスレッドで）
             {
@@ -409,6 +469,9 @@ pub fn run() {
             setup,
             save_setup,
             chat_send,
+            update_state,
+            update_check,
+            update_apply,
             set_manager_model,
             archive_cards,
             unarchive_card,

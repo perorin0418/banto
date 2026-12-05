@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, describeRequest, MODEL_SUGGESTIONS, onOverviewChanged, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard } from "./api";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { api, describeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard } from "./api";
 import { TerminalPane } from "./TerminalPane";
 import logo from "../src-tauri/icons/icon.svg";
 import "./App.css";
@@ -131,6 +132,15 @@ export default function App() {
   const [theme, setTheme] = useTheme();
   const [setupOpen, setSetupOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [update, setUpdate] = useState<UpdateState | null>(null);
+  useEffect(() => {
+    const load = () => api.updateState().then(setUpdate).catch(() => {});
+    load();
+    const un = onUpdateChanged(load);
+    return () => {
+      un.then((f) => f());
+    };
+  }, []);
   const setupChecked = useRef(false);
   const boardRef = useRef<HTMLElement>(null);
   useCardMotion(boardRef, ov);
@@ -233,6 +243,19 @@ export default function App() {
         </div>
       </header>
 
+      {update?.status === "ready" && (
+        <div className="banner update">
+          新しい版 v{update.latest} の準備ができました（今は v{update.current}）。番頭とワーカーは動いたままで、アプリだけが起動し直します。
+          <button className="btn small primary" onClick={() => run(api.updateApply)}>
+            再起動して更新
+          </button>
+          {update.url && (
+            <button className="btn small ghost" onClick={() => openUrl(update.url!)}>
+              変更点
+            </button>
+          )}
+        </div>
+      )}
       {!ov.token_set && (
         <div className="banner warn">
           Claude Code のトークンが未設定です。
@@ -506,6 +529,61 @@ function Modal({
   );
 }
 
+/** 版と自動アップデートの状態。 */
+function UpdateInfo() {
+  const [u, setU] = useState<UpdateState | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api.updateState().then(setU).catch(() => {});
+  }, []);
+  if (!u) return null;
+  const label: Record<UpdateState["status"], string> = {
+    idle: "まだ確かめていません",
+    checking: "確かめています…",
+    up_to_date: "最新です",
+    downloading: `v${u.latest} をダウンロードしています…`,
+    ready: `v${u.latest} の準備ができました（画面の上の「再起動して更新」で入れ替わります）`,
+    error: `確かめられませんでした: ${u.message ?? ""}`,
+    unsupported: u.latest
+      ? `v${u.latest} があります（この環境では自動で入れ替えられません。リリースのページから入れてください）`
+      : "この環境では自動で入れ替えられません（Windows の banto.exe だけ）",
+  };
+  return (
+    <div className="update-info">
+      <dl className="paths">
+        <dt>版</dt>
+        <dd>v{u.current}</dd>
+        <dt>自動アップデート</dt>
+        <dd>
+          {label[u.status]}
+          {u.checked_at && <span className="muted small">（{u.checked_at} に確認。起動時と6時間ごとに確かめます）</span>}
+        </dd>
+      </dl>
+      <div className="update-actions">
+        <button
+          className="btn small"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            try {
+              setU(await api.updateCheck());
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          {busy ? "確かめています…" : "今すぐ確かめる"}
+        </button>
+        {u.url && (
+          <button className="btn small ghost" onClick={() => openUrl(u.url!)}>
+            リリースのページ
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** フォルダーの印（絵文字のフォントが無い環境でも同じに見えるよう、図で描く）。 */
 function FolderIcon() {
   return (
@@ -729,7 +807,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void }) {
     { id: "common", label: "共通の指示" },
     { id: "manager", label: "番頭" },
     { id: "token", label: "Claude Code" },
-    { id: "paths", label: "保存先" },
+    { id: "paths", label: "情報" },
   ];
   return (
     <Modal title="設定" onClose={props.onClose} wide keepOnBackdrop>
@@ -877,6 +955,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void }) {
 
           {tab === "paths" && (
             <div className="settings-body">
+              <UpdateInfo />
               <dl className="paths">
                 <dt>規則ファイル</dt>
                 <dd><code>{cur.rules_path}</code></dd>

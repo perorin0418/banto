@@ -78,3 +78,15 @@ cargo build --release -p banto --features tauri/custom-protocol
 
 exe は `%TEMP%\banto-target-win\release\banto.exe` にできる。`banto.exe` と同じフォルダーに Linux 用の `banto-mailbox` を置く。banto は、環境変数 `BANTO_MAILBOX_BIN` → exe と同じフォルダー → 同梱のリソース、の順に探す。
 データディレクトリは既定で `%APPDATA%\banto`。トークンが無いと、起動したときに「設定」の画面が開く。作業種別（名前・koya のプロファイル・作業ディレクトリ・確認なしで動かすか）と、Claude Code のトークンを入れて保存する（規則ファイルの `workers` と、データディレクトリの `claude-token` に書かれる）。後から変えるときは、右上の「設定」から開く。作業種別のプロファイルが koya に無ければ、banto が作る。manager の作業ディレクトリは、データディレクトリの `manager-workdir`（空のフォルダー）を自動で使う。
+
+## 自動アップデートとリリース
+
+banto.exe は、起動時と6時間ごとに GitHub の最新リリースを確かめる。新しい版があれば `banto-windows-x64.zip` をダウンロードし、`SHA256SUMS` と照らしてから exe の隣の `.update` に準備する。画面の上の「再起動して更新」か、次に起動したときに入れ替わる（docs/design.md の 4.11）。
+
+リリースには、次の2つを添える（どちらが欠けても自動アップデートは動かない）。
+
+- `banto-windows-x64.zip`: `banto-windows-x64/banto.exe` と `banto-windows-x64/banto-mailbox` を入れる
+- `SHA256SUMS`: `sha256sum banto-windows-x64.zip` の出力（`<ハッシュ>  banto-windows-x64.zip`）
+
+版は `Cargo.toml`（workspace）・`app/src-tauri/tauri.conf.json`・`app/package.json` の3か所をそろえて上げ、タグは `v<版>` にする。試験では、環境変数 `BANTO_UPDATE_FEED` に、GitHub の API と同じ形の JSON の場所（`file://` も可）を渡す。
+
