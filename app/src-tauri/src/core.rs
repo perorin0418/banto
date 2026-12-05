@@ -86,13 +86,20 @@ impl Paths {
         Ok(())
     }
 
-    /// コンテナに見せてよいフォルダーか。無いフォルダー、データディレクトリ（トークン・規則ファイル）に重なるフォルダーは不可。
+    /// 追加で見せてよいフォルダーか。作業ディレクトリとして渡せること（[`Paths::check_workdir`]）に加えて、
+    /// ネットワーク上のフォルダーは不可（koya が追加のマウントでネットワーク上のパスを扱えないため）。
     pub fn check_shareable(&self, dir: &str) -> Result<()> {
         if is_unc(dir) {
             bail!(
                 "ネットワーク上のフォルダー {dir} は、追加では見せられません（koya が追加のマウントでネットワーク上のパスを扱えないため）。作業種別の作業ディレクトリにするか、手元にコピーしたものを見せてください"
             );
         }
+        self.check_workdir(dir)
+    }
+
+    /// 作業種別の作業ディレクトリにしてよいフォルダーか。無いフォルダー、データディレクトリ（トークン・規則ファイル）に
+    /// 重なるフォルダーは不可。ネットワーク上のフォルダーはよい（koya がカレントディレクトリとして CIFS でつなぐ）。
+    pub fn check_workdir(&self, dir: &str) -> Result<()> {
         let p = Path::new(dir);
         if !p.is_dir() {
             bail!("フォルダー {dir} がありません");
@@ -1276,7 +1283,10 @@ impl Core {
                 .has_session(&s.container, "manager")
                 .unwrap_or(true);
             match (s.ended_at.is_none(), alive) {
-                (true, true) => return Ok(false),
+                (true, true) => {
+                    self.refresh_manager_prompt(db, &s)?;
+                    return Ok(false);
+                }
                 (true, false) => {
                     db.end_session("manager")?;
                     db.log("manager のセッションが無くなっていたので、終了として扱った")?;
@@ -1286,6 +1296,7 @@ impl Core {
                     db.reopen_session("manager")?;
                     SessionBox::new(&s.box_dir).write_status(&Status::now(State::Idle, None))?;
                     db.log("manager は動いていたので、そのまま使う")?;
+                    self.refresh_manager_prompt(db, &s)?;
                     return Ok(false);
                 }
                 (false, false) => {}
@@ -1299,6 +1310,27 @@ impl Core {
             db.add_chat(APP_NAME, "manager のコンテナを準備しています")?;
         }
         Ok(true)
+    }
+
+    /// 動いている manager の指示文が、今の版と違えば（banto を更新した）、新しい指示文を受け取り箱に届ける。
+    /// 指示文はセッションの起動のときに一度だけ読まれるので、動き続けている manager は古いままになるため。
+    /// 次に起動し直したときのために、受け取り箱の prompt.md も今の版にする。
+    fn refresh_manager_prompt(&self, db: &Db, s: &SessionRow) -> Result<()> {
+        let sbox = SessionBox::new(&s.box_dir);
+        let path = sbox.root().join("prompt.md");
+        if fs::read_to_string(&path).ok().as_deref() == Some(MANAGER_PROMPT) {
+            return Ok(());
+        }
+        fs::write(&path, MANAGER_PROMPT)?;
+        sbox.put_inbox(&Message::notice(
+            "manager",
+            &format!(
+                "banto が更新され、あなたへの指示文（役割と決まり）が新しくなりました。起動のときに読んだ指示文の代わりに、これからは次の内容に従ってください。今の作業と、主人とのやり取りは、そのまま続けてください。\n\n----- 新しい指示文 -----\n{MANAGER_PROMPT}"
+            ),
+            None,
+        ))?;
+        db.log("manager の指示文が新しくなったので、受け取り箱に届けた")?;
+        Ok(())
     }
 
     /// manager のセッションを作る（規則ファイルのプロファイル・モデルで）。
@@ -2401,7 +2433,7 @@ impl Core {
             w.browser_sites = norm_sites(&t.browser_sites)
                 .with_context(|| format!("作業種別「{name}」の開いてよいサイト"))?;
             for d in &w.workdirs {
-                self.paths.check_shareable(d)?;
+                self.paths.check_workdir(d)?;
             }
             workers.push(w);
         }
@@ -2540,7 +2572,7 @@ impl Core {
         skip_permissions: bool,
         model: Option<String>,
     ) -> Result<()> {
-        let w = work_type_rule(
+        let mut w = work_type_rule(
             name.trim(),
             profile.trim(),
             workdirs,
@@ -2548,9 +2580,17 @@ impl Core {
             model,
         )?;
         for d in &w.workdirs {
-            self.paths.check_shareable(d)?;
+            self.paths.check_workdir(d)?;
         }
         let mut rules = Rules::load(&self.paths.rules())?;
+        // 同じ名前を登録し直すときも、人だけが決める開いてよいサイトは引き継ぐ（manager の依頼では変えない）
+        if let Some(old) = rules
+            .workers
+            .iter()
+            .find(|x| x.name.as_deref() == w.name.as_deref())
+        {
+            w.browser_sites = old.browser_sites.clone();
+        }
         rules
             .workers
             .retain(|x| x.name.as_deref() != w.name.as_deref());

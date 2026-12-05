@@ -1888,3 +1888,129 @@ fn browser_sites_in_settings() {
             .is_err()
     );
 }
+
+#[test]
+fn network_folder_can_be_workdir_but_not_extra() {
+    let t = setup("");
+    // 作業ディレクトリの確かめでは、ネットワーク上だからという理由では断らない（無ければ「ありません」）
+    let e = t
+        .core
+        .paths
+        .check_workdir(r"\\server\share\会議")
+        .unwrap_err();
+    assert!(
+        !format!("{e:#}").contains("追加では見せられません"),
+        "{e:#}"
+    );
+    // 追加で見せるときは断る
+    let e = t
+        .core
+        .paths
+        .check_shareable(r"\\server\share\会議")
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("追加では見せられません"));
+}
+
+#[test]
+fn re_register_work_type_keeps_browser_sites() {
+    let t = setup("");
+    let docs = t._dir.path().join("docs");
+    let more = t._dir.path().join("more");
+    fs::create_dir_all(&docs).unwrap();
+    fs::create_dir_all(&more).unwrap();
+    let (docs, more) = (docs.display().to_string(), more.display().to_string());
+    let mut v = t.core.setup().unwrap();
+    v.work_types.push(WorkType {
+        name: "資料作成".into(),
+        profile: "banto-docs".into(),
+        workdirs: vec![docs.clone()],
+        skip_permissions: true,
+        model: None,
+        memory: None,
+        browser_sites: vec!["example.go.jp".into()],
+    });
+    t.core
+        .save_setup(SetupInput {
+            work_types: v.work_types,
+            token: None,
+            common: None,
+            manager_model: None,
+        })
+        .unwrap();
+    // manager が作業ディレクトリを足して登録し直す（承認を経る）
+    t.core.start_manager().unwrap();
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::AddWorkType {
+                name: "資料作成".into(),
+                profile: "banto-docs".into(),
+                workdirs: vec![docs.clone(), more.clone()],
+                skip_permissions: true,
+                reason: None,
+                model: None,
+            },
+        ),
+    );
+    t.core.tick();
+    let a = t.core.overview().unwrap().approvals[0].id;
+    t.core.approve(a).unwrap();
+    let r = Rules::load(&t.core.paths.rules()).unwrap();
+    let w = r
+        .workers
+        .iter()
+        .find(|w| w.name.as_deref() == Some("資料作成"))
+        .unwrap();
+    assert_eq!(w.workdirs, vec![docs, more]);
+    assert_eq!(w.browser_sites, vec!["example.go.jp".to_string()]);
+    assert_eq!(
+        r.workers
+            .iter()
+            .filter(|w| w.name.as_deref() == Some("資料作成"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn running_manager_gets_new_prompt() {
+    let t = setup("");
+    fs::write(t.core.paths.token(), "tok\n").unwrap();
+    assert!(t.core.ensure_manager().unwrap());
+    let sbox = t.sbox("manager");
+    let prompt = sbox.root().join("prompt.md");
+    // 同じ版なら何も届けない
+    assert!(!t.core.ensure_manager().unwrap());
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .all(|b| !b.contains("新しい指示文"))
+    );
+    // 古い版の banto で起動した manager が動き続けている
+    fs::write(&prompt, "古い指示文").unwrap();
+    assert!(!t.core.ensure_manager().unwrap());
+    let bodies = t.inbox_bodies("manager");
+    let n = bodies.iter().filter(|b| b.contains("新しい指示文")).count();
+    assert_eq!(n, 1);
+    assert!(bodies.iter().any(|b| b.contains(super::MANAGER_PROMPT)));
+    assert_eq!(fs::read_to_string(&prompt).unwrap(), super::MANAGER_PROMPT);
+    // 2回は届けない
+    assert!(!t.core.ensure_manager().unwrap());
+    assert_eq!(
+        t.inbox_bodies("manager")
+            .iter()
+            .filter(|b| b.contains("新しい指示文"))
+            .count(),
+        1
+    );
+    // 終了と記録していたが動いていた manager でも届ける
+    fs::write(&prompt, "古い指示文").unwrap();
+    t.fake.sessions.lock().unwrap().remove("manager");
+    for _ in 0..LIVENESS_EVERY * 2 {
+        t.core.tick();
+    }
+    t.fake.sessions.lock().unwrap().insert("manager".into());
+    assert!(!t.core.ensure_manager().unwrap());
+    assert_eq!(fs::read_to_string(&prompt).unwrap(), super::MANAGER_PROMPT);
+}
