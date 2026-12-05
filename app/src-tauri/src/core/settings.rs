@@ -72,6 +72,32 @@ fn yes_no(b: bool) -> &'static str {
     if b { "はい" } else { "いいえ" }
 }
 
+/// 一覧の変わるところ。全部を前後に並べると長くて読みにくいので、足すもの・外すものだけを書く。
+fn list_change(head: &str, label: &str, before: &[String], after: &[String]) -> Vec<String> {
+    let added: Vec<String> = after
+        .iter()
+        .filter(|x| !before.contains(x))
+        .cloned()
+        .collect();
+    let removed: Vec<String> = before
+        .iter()
+        .filter(|x| !after.contains(x))
+        .cloned()
+        .collect();
+    let mut out = Vec::new();
+    if !added.is_empty() {
+        out.push(format!("{head}の{label}に足す: {}", added.join("、")));
+    }
+    if !removed.is_empty() {
+        out.push(format!("{head}の{label}から外す: {}", removed.join("、")));
+    }
+    if out.is_empty() {
+        // 中身は同じで、順番だけが変わった
+        out.push(format!("{head}の{label}の順番: {}", list(after)));
+    }
+    out
+}
+
 /// 作業種別の変わるところ（人に見せる文）。
 fn describe_work_type(before: Option<&WorkType>, after: &WorkType) -> Vec<String> {
     let Some(b) = before else {
@@ -97,10 +123,11 @@ fn describe_work_type(before: Option<&WorkType>, after: &WorkType) -> Vec<String
         ));
     }
     if b.workdirs != after.workdirs {
-        out.push(format!(
-            "{head}の作業ディレクトリ: {} → {}",
-            list(&b.workdirs),
-            list(&after.workdirs)
+        out.extend(list_change(
+            &head,
+            "作業ディレクトリ",
+            &b.workdirs,
+            &after.workdirs,
         ));
     }
     if b.skip_permissions != after.skip_permissions {
@@ -118,10 +145,11 @@ fn describe_work_type(before: Option<&WorkType>, after: &WorkType) -> Vec<String
         ));
     }
     if b.browser_sites != after.browser_sites {
-        out.push(format!(
-            "{head}のブラウザーで開いてよいサイト: {} → {}",
-            list(&b.browser_sites),
-            list(&after.browser_sites)
+        out.extend(list_change(
+            &head,
+            "ブラウザーで開いてよいサイト",
+            &b.browser_sites,
+            &after.browser_sites,
         ));
     }
     let (bm, am) = (

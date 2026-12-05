@@ -88,29 +88,87 @@ function fold(lines: DiffLine[]): (DiffLine | { skip: number })[] {
   return out;
 }
 
-export function DiffView({ head, lines }: { head: string; lines: DiffLine[] }) {
+/** 差分の行を、色分けして折りたためる形で出す。 */
+function DiffBlock({ lines }: { lines: DiffLine[] }) {
   const add = lines.filter((l) => l.op === "+").length;
   const del = lines.filter((l) => l.op === "-").length;
   return (
+    <details open={add + del <= 12}>
+      <summary>
+        変更 <span className="nd-add">+{add}</span> <span className="nd-del">−{del}</span> 行
+      </summary>
+      <div className="diff">
+        {fold(lines).map((l, i) =>
+          "skip" in l ? (
+            <div key={i} className="diff-skip">… 変わらない {l.skip} 行 …</div>
+          ) : (
+            <div key={i} className={`diff-line ${l.op === "+" ? "add" : l.op === "-" ? "del" : "ctx"}`}>
+              <span className="diff-op">{l.op === " " ? "" : l.op === "-" ? "−" : "+"}</span>
+              <span className="diff-text">{l.text ? <RichText text={l.text} /> : " "}</span>
+            </div>
+          ),
+        )}
+      </div>
+    </details>
+  );
+}
+
+export function DiffView({ head, lines }: { head: string; lines: DiffLine[] }) {
+  return (
     <div className="msg-body notice-diff">
       <div className="nd-head">{head}</div>
-      <details open={add + del <= 12}>
-        <summary>
-          変更 <span className="nd-add">+{add}</span> <span className="nd-del">−{del}</span> 行
-        </summary>
-        <div className="diff">
-          {fold(lines).map((l, i) =>
-            "skip" in l ? (
-              <div key={i} className="diff-skip">… 変わらない {l.skip} 行 …</div>
-            ) : (
-              <div key={i} className={`diff-line ${l.op === "+" ? "add" : l.op === "-" ? "del" : "ctx"}`}>
-                <span className="diff-op">{l.op === " " ? "" : l.op === "-" ? "−" : "+"}</span>
-                <span className="diff-text">{l.text ? <RichText text={l.text} /> : " "}</span>
-              </div>
-            ),
-          )}
-        </div>
-      </details>
+      <DiffBlock lines={lines} />
+    </div>
+  );
+}
+
+const isDiffLine = (l: string) => /^[+\- ] /.test(l) || l === "+" || l === "-";
+
+/**
+ * 管理アプリの知らせ。文の途中に差分（行頭が「+ 」「- 」「  」の行が続くところ）があれば、そこだけ差分として出す
+ * （設定の変更で、覚え書きや共通の指示の違いを、ほかの項目と一緒に知らせるとき）。
+ */
+export function AppNotice({ text }: { text: string }) {
+  const whole = splitDiff(text);
+  if (whole) return <DiffView head={whole.head} lines={whole.lines} />;
+  const lines = text.split("\n");
+  const parts: ({ text: string } | { diff: DiffLine[] })[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    let j = i;
+    while (j < lines.length && isDiffLine(lines[j])) j++;
+    const run = lines.slice(i, j);
+    if (run.length >= 2 && run.some((l) => l.startsWith("+") || l.startsWith("-"))) {
+      parts.push({ diff: run.map((l) => ({ op: l[0] as DiffLine["op"], text: l.slice(2) })) });
+      i = j;
+      continue;
+    }
+    // 差分でない行は、次の差分の始まりまでまとめる
+    let k = Math.max(j, i + 1);
+    while (k < lines.length && !(isDiffLine(lines[k]) && isDiffLine(lines[k + 1] ?? ""))) k++;
+    parts.push({ text: lines.slice(i, k).join("\n") });
+    i = k;
+  }
+  if (!parts.some((p) => "diff" in p)) {
+    return (
+      <div className="msg-body rich">
+        <RichText text={text} />
+      </div>
+    );
+  }
+  return (
+    <div className="msg-body notice-diff">
+      {parts.map((p, n) =>
+        "diff" in p ? (
+          <div key={n} className="nd-block">
+            <DiffBlock lines={p.diff} />
+          </div>
+        ) : (
+          <div key={n} className="nd-head rich">
+            <RichText text={p.text} />
+          </div>
+        ),
+      )}
     </div>
   );
 }

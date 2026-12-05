@@ -261,6 +261,9 @@ code { font-size: 12px; word-break: break-all; }
 .rt-gap { height: 0.5em; }
 .rt-pre { font-family: ui-monospace, "Cascadia Mono", "Noto Sans Mono", monospace; font-size: 12px; white-space: pre-wrap; }
 .notice-diff .nd-head { white-space: pre-wrap; margin-bottom: 6px; color: var(--muted); }
+.notice-diff .nd-head.rich { white-space: normal; color: var(--text); }
+.notice-diff .nd-block { margin: 2px 0 8px 1.1em; }
+.msg.from-app.long .msg-body.notice-diff { max-height: none; overflow: visible; }
 .notice-diff summary { cursor: pointer; color: var(--muted); font-size: 12px; user-select: none; }
 .nd-add { color: var(--diff-add-text); font-weight: 600; }
 .nd-del { color: var(--diff-del-text); font-weight: 600; }

@@ -4,7 +4,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard, type BrowserWait } from "./api";
 import { TerminalPane } from "./TerminalPane";
-import { DiffView, RichText, splitDiff } from "./ChatText";
+import { AppNotice, RichText } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
 import "./App.css";
 
@@ -885,7 +885,6 @@ function ChatPanel(props: {
         )}
         {props.chat.map((c) => {
           const app = c.from === "banto";
-          const diff = app ? splitDiff(c.text) : null;
           return (
             <li
               key={c.id}
@@ -896,8 +895,8 @@ function ChatPanel(props: {
                   {who(c.from)} <time>{c.at.slice(11, 16)}</time>
                 </div>
               )}
-              {diff ? (
-                <DiffView head={diff.head} lines={diff.lines} />
+              {app ? (
+                <AppNotice text={c.text} />
               ) : c.from === "master" ? (
                 <div className="msg-body plain">{c.text}</div>
               ) : (
