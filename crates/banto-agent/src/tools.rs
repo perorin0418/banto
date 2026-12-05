@@ -2,7 +2,7 @@
 //! 道具を役割で絞るのは使い勝手のため。守りは管理アプリの配達係が規則で行う。
 
 use anyhow::{Context, Result, anyhow, bail};
-use banto_core::{Column, Message, Request};
+use banto_core::{Column, Message, Request, WorkTypePatch};
 use serde_json::{Value, json};
 
 use crate::{Env, Role};
@@ -136,6 +136,38 @@ pub fn list(env: &Env) -> Vec<Value> {
                     "reason": { "type": "string", "description": "書き換えたい理由（主人に見せる。例: Python が要る）" }
                 }),
                 &["profile", "dockerfile"],
+            ),
+            tool(
+                "request_settings_change",
+                "設定の変更を管理アプリに依頼する。主人の設定の画面でできること（作業種別の追加・変更・名前の変更・削除、ブラウザーで開いてよいサイト、覚え書き、共通の指示、manager のモデル、ワーカーの上限、見回りの間隔）は、すべてこれで頼める。主人がチャットで承認したときだけ反映する。今の値は read_board の allowed.workers と settings にある。指定しなかった項目は変わらない。トークンは扱えない（主人に設定の画面で入れてもらう）。結果は受け取り箱に届く。",
+                json!({
+                    "work_types": {
+                        "type": "array",
+                        "description": "作業種別の変更か追加。name で指す。無い name なら追加になり、profile と workdirs が要る",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "作業種別の名前" },
+                                "new_name": { "type": "string", "description": "名前を変えるとき、新しい名前" },
+                                "profile": { "type": "string", "description": "koya のプロファイル" },
+                                "workdirs": { "type": "array", "items": { "type": "string" }, "description": "作業ディレクトリ（全部で置き換える。主人が言ったパスをそのまま使う）" },
+                                "skip_permissions": { "type": "boolean", "description": "確認なしで動かすか" },
+                                "model": { "type": "string", "description": "既定のモデル（空文字で Claude Code の既定）" },
+                                "browser_sites": { "type": "array", "items": { "type": "string" }, "description": "ブラウザーで開いてよいサイトのホスト名（全部で置き換える。空の配列でブラウザーを使わせない）" },
+                                "memory": { "type": "string", "description": "覚え書きの全文（置き換える）" }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "remove_work_types": { "type": "array", "items": { "type": "string" }, "description": "消す作業種別の名前" },
+                    "common": { "type": "string", "description": "全作業種別に共通の指示の全文（置き換える）" },
+                    "manager_model": { "type": "string", "description": "manager のモデル（空文字で Claude Code の既定）" },
+                    "max_workers": { "type": "integer", "description": "同時に動かすワーカーの上限" },
+                    "max_starts_per_day": { "type": "integer", "description": "1日に起動してよい回数" },
+                    "patrol_minutes": { "type": "integer", "description": "見回りの間隔（分。0 で止める）" },
+                    "reason": { "type": "string", "description": "変えたい理由（主人に見せる）" }
+                }),
+                &[],
             ),
             tool(
                 "read_board",
@@ -318,6 +350,54 @@ pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
                 },
             )
         }
+        "request_settings_change" => {
+            manager_only(env, name)?;
+            let strings = |v: &Value| -> Vec<String> {
+                v.as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut work_types = Vec::new();
+            for w in args
+                .get("work_types")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                work_types.push(WorkTypePatch {
+                    name: s(w, "name")?.into(),
+                    new_name: opt_s(w, "new_name"),
+                    profile: opt_s(w, "profile"),
+                    workdirs: w.get("workdirs").map(strings),
+                    skip_permissions: w.get("skip_permissions").and_then(Value::as_bool),
+                    model: opt_s(w, "model"),
+                    browser_sites: w.get("browser_sites").map(strings),
+                    memory: opt_s(w, "memory"),
+                });
+            }
+            let num = |k: &str| args.get(k).and_then(Value::as_u64);
+            request(
+                env,
+                Request::ChangeSettings {
+                    work_types,
+                    remove_work_types: args
+                        .get("remove_work_types")
+                        .map(strings)
+                        .unwrap_or_default(),
+                    common: opt_s(args, "common"),
+                    manager_model: opt_s(args, "manager_model"),
+                    max_workers: num("max_workers").map(|n| n as usize),
+                    max_starts_per_day: num("max_starts_per_day").map(|n| n as usize),
+                    patrol_minutes: num("patrol_minutes"),
+                    reason: opt_s(args, "reason"),
+                },
+            )
+        }
         "read_board" => {
             manager_only(env, name)?;
             let p = env.sbox.board_path();
@@ -385,6 +465,45 @@ mod tests {
                 note: Some("まとめた".into())
             })
         );
+    }
+
+    #[test]
+    fn settings_change_request() {
+        let (_d, e) = env(Role::Manager);
+        call(
+            &e,
+            "request_settings_change",
+            &json!({
+                "work_types": [{ "name": "調べもの", "browser_sites": ["helpdesk.example.go.jp"] }],
+                "remove_work_types": ["古いもの"],
+                "max_workers": 2,
+                "reason": "主人の指示"
+            }),
+        )
+        .unwrap();
+        let out = e.sbox.list_outbox().unwrap();
+        let Some(Request::ChangeSettings {
+            work_types,
+            remove_work_types,
+            max_workers,
+            common,
+            ..
+        }) = &out[0].1.request
+        else {
+            panic!("設定の変更の依頼ではない");
+        };
+        assert_eq!(work_types[0].name, "調べもの");
+        assert_eq!(
+            work_types[0].browser_sites.as_deref(),
+            Some(&["helpdesk.example.go.jp".to_string()][..])
+        );
+        assert_eq!(work_types[0].workdirs, None);
+        assert_eq!(remove_work_types, &vec!["古いもの".to_string()]);
+        assert_eq!(*max_workers, Some(2));
+        assert_eq!(*common, None);
+        // ワーカーは使えない
+        let (_d, w) = env(Role::Worker);
+        assert!(call(&w, "request_settings_change", &json!({})).is_err());
     }
 
     #[test]

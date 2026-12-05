@@ -188,6 +188,8 @@ export function describeRequest(r: Approval["request"]): string {
       return `${r.profile}・${r.workdir} のコンテナを削除`;
     case "change_profile":
       return `プロファイル ${r.profile} の Dockerfile を書き換え（差分は上のメッセージ）`;
+    case "change_settings":
+      return "設定の変更（中身は上のメッセージ）";
     case "add_work_type":
       return `作業種別「${r.name}」を登録（${r.profile}・${(r.workdirs as string[]).join("、")}${r.skip_permissions ? "・確認なし" : ""}）`;
     default:

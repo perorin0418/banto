@@ -2014,3 +2014,178 @@ fn running_manager_gets_new_prompt() {
     assert!(!t.core.ensure_manager().unwrap());
     assert_eq!(fs::read_to_string(&prompt).unwrap(), super::MANAGER_PROMPT);
 }
+
+#[test]
+fn settings_change_from_chat_needs_approval() {
+    let t = setup("");
+    let docs = t._dir.path().join("docs");
+    let repo = t._dir.path().join("repo");
+    fs::create_dir_all(&docs).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let (docs, repo) = (docs.display().to_string(), repo.display().to_string());
+    let mut v = t.core.setup().unwrap();
+    for (name, dir) in [("会議資料", &docs), ("会議資料自動化", &repo)] {
+        v.work_types.push(WorkType {
+            name: name.into(),
+            profile: "banto-docs".into(),
+            workdirs: vec![dir.clone()],
+            skip_permissions: true,
+            model: None,
+            memory: Some(format!("{name} の覚え書き\n")),
+            browser_sites: vec![],
+        });
+    }
+    t.core
+        .save_setup(SetupInput {
+            work_types: v.work_types,
+            token: Some("tok".into()),
+            common: None,
+            manager_model: None,
+        })
+        .unwrap();
+    t.core.start_manager().unwrap();
+    // 統合・サイトの追加・名前の変更・削除・共通の指示・上限を、1つの依頼で
+    let req = Request::ChangeSettings {
+        work_types: vec![banto_core::WorkTypePatch {
+            name: "会議資料".into(),
+            new_name: Some("課内会議資料".into()),
+            workdirs: Some(vec![docs.clone(), repo.clone()]),
+            browser_sites: Some(vec!["https://helpdesk.example.go.jp/hc/ja".into()]),
+            ..Default::default()
+        }],
+        remove_work_types: vec!["会議資料自動化".into()],
+        common: Some("日本語で書く\n".into()),
+        manager_model: None,
+        max_workers: Some(2),
+        max_starts_per_day: None,
+        patrol_minutes: Some(0),
+        reason: Some("1つにまとめる".into()),
+    };
+    t.send("manager", Message::request("manager", req.clone()));
+    t.core.tick();
+    // 承認されるまで変わらない
+    let before = t.core.setup().unwrap();
+    assert_eq!(before.work_types.len(), 3);
+    let ov = t.core.overview().unwrap();
+    let msg = ov
+        .chat
+        .iter()
+        .find(|c| c.text.contains("設定の変更を求めています"))
+        .expect("チャットに出る");
+    for x in [
+        "作業種別「会議資料」の名前: 会議資料 → 課内会議資料",
+        "作業ディレクトリ",
+        "ブラウザーで開いてよいサイト: （なし） → helpdesk.example.go.jp",
+        "作業種別「会議資料自動化」を消す",
+        "共通の指示",
+        "同時に動かすワーカーの上限: 1 → 2",
+        "見回りの間隔（分。0 で止める）: 0 → 0",
+    ] {
+        if x.contains("0 → 0") {
+            assert!(!msg.text.contains(x), "変わらないものは出さない");
+        } else {
+            assert!(msg.text.contains(x), "{x}\n{}", msg.text);
+        }
+    }
+    let a = ov.approvals.iter().find(|a| a.card.is_none()).unwrap().id;
+    t.core.approve(a).unwrap();
+    let after = t.core.setup().unwrap();
+    let names: Vec<&str> = after.work_types.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, vec!["banto-dev", "課内会議資料"]);
+    let w = &after.work_types[1];
+    assert_eq!(w.workdirs, vec![docs.clone(), repo.clone()]);
+    assert_eq!(w.browser_sites, vec!["helpdesk.example.go.jp".to_string()]);
+    // 名前を変えても覚え書きは引き継ぐ
+    assert_eq!(w.memory.as_deref(), Some("会議資料 の覚え書き\n"));
+    assert_eq!(after.common, "日本語で書く\n");
+    let r = Rules::load(&t.core.paths.rules()).unwrap();
+    assert_eq!(r.limits.max_workers, 2);
+    // トークンはそのまま
+    assert_eq!(t.core.paths.read_token().unwrap().as_deref(), Some("tok"));
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("承認され、実行しました: 設定の変更"))
+    );
+    // 同じ依頼をもう一度出しても、変わるところが無ければ断る（承認待ちにしない）
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::ChangeSettings {
+                work_types: vec![],
+                remove_work_types: vec![],
+                common: Some("日本語で書く\n".into()),
+                manager_model: None,
+                max_workers: None,
+                max_starts_per_day: None,
+                patrol_minutes: None,
+                reason: None,
+            },
+        ),
+    );
+    t.core.tick();
+    assert!(t.core.overview().unwrap().approvals.is_empty());
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("変わるところがありません"))
+    );
+    // 広すぎるサイトや、無い作業種別の削除は、依頼の時点で断る
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::ChangeSettings {
+                work_types: vec![banto_core::WorkTypePatch {
+                    name: "課内会議資料".into(),
+                    browser_sites: Some(vec!["jp".into()]),
+                    ..Default::default()
+                }],
+                remove_work_types: vec!["無いもの".into()],
+                common: None,
+                manager_model: None,
+                max_workers: None,
+                max_starts_per_day: None,
+                patrol_minutes: None,
+                reason: None,
+            },
+        ),
+    );
+    t.core.tick();
+    assert!(t.core.overview().unwrap().approvals.is_empty());
+}
+
+#[test]
+fn settings_change_rejected() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::ChangeSettings {
+                work_types: vec![],
+                remove_work_types: vec![],
+                common: Some("新しい指示".into()),
+                manager_model: None,
+                max_workers: None,
+                max_starts_per_day: None,
+                patrol_minutes: None,
+                reason: None,
+            },
+        ),
+    );
+    t.core.tick();
+    let a = t.core.overview().unwrap().approvals[0].id;
+    t.core.reject(a, "まだいい").unwrap();
+    assert_eq!(t.core.setup().unwrap().common, "");
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .chat
+            .iter()
+            .any(|c| c.text.contains("設定の変更を却下しました: まだいい"))
+    );
+}

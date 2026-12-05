@@ -130,6 +130,55 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
     },
+    /// 設定の変更（設定の画面でできることを、チャットからも頼めるようにする）。必ず人の承認を経る。
+    /// トークンだけは扱わない（秘密の値をチャットや受け取り箱に通さないため）。
+    ChangeSettings {
+        /// 作業種別の変更か追加（名前で指す。無い名前なら追加で、profile と workdirs が要る）
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        work_types: Vec<WorkTypePatch>,
+        /// 消す作業種別の名前
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove_work_types: Vec<String>,
+        /// 全作業種別に共通の指示（全文で置き換える）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        common: Option<String>,
+        /// manager のモデル（空なら Claude Code の既定）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manager_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_workers: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_starts_per_day: Option<usize>,
+        /// 見回りの間隔（分。0 で止める）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patrol_minutes: Option<u64>,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
+/// 作業種別の変更。None の項目は変えない。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct WorkTypePatch {
+    pub name: String,
+    /// 名前を変えるとき
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdirs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_permissions: Option<bool>,
+    /// 既定のモデル（空なら Claude Code の既定）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// ブラウザーで開いてよいサイト（全部で置き換える。空なら使わせない）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_sites: Option<Vec<String>>,
+    /// 覚え書き（全文で置き換える）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
 }
 
 /// 受け取り箱の1件。1件を1つの JSON ファイルにする。

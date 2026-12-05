@@ -1831,6 +1831,30 @@ impl Core {
                     None,
                 )?;
             }
+            Request::ChangeSettings { reason, .. } => {
+                let patch = settings::SettingsPatch::from_request(&req).unwrap();
+                let planned = self.plan_settings(&patch)?;
+                // 規則ファイルや指示を変えるので、いつも人の承認を経る（チャットに承認・却下のボタンを出す）
+                let why = reason.clone().unwrap_or_default();
+                db.add_approval(from, &req, "設定の変更", None)?;
+                db.add_chat(
+                    APP_NAME,
+                    &format!(
+                        "{from} が設定の変更を求めています。\n{}{}",
+                        planned.description,
+                        if why.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n理由: {why}")
+                        }
+                    ),
+                )?;
+                rep.alerts.push(Alert {
+                    title: "設定の変更の承認が必要です".into(),
+                    body: planned.description.chars().take(120).collect(),
+                });
+                self.notice(db, from, "設定の変更を、主人の承認に回しました", None)?;
+            }
             Request::CardCreate {
                 title,
                 source,
@@ -2037,11 +2061,22 @@ impl Core {
                     "name": w.name, "profile": w.profile, "workdirs": w.workdirs, "skip_permissions": w.skip_permissions, "browser_sites": w.browser_sites,
                     "dockerfile": self.paths.read_profile(&w.profile),
                     "model": w.model,
+                    "memory": w.name.as_deref().map(|n| Paths::read_text(&self.paths.memory(n))),
                 })).collect::<Vec<_>>(),
                 "max_workers": r.limits.max_workers,
                 "running_workers": workers.len(),
                 "max_starts_per_day": r.limits.max_starts_per_day,
                 "started_today": db.starts_today().unwrap_or(0),
+            })
+        });
+        // 今の設定（request_settings_change で変えるときの元。トークンは載せない）
+        let settings = Rules::load(&self.paths.rules()).ok().map(|r| {
+            json!({
+                "common": Paths::read_text(&self.paths.common()),
+                "manager_model": r.manager.model,
+                "patrol_minutes": r.patrol_minutes,
+                "max_workers": r.limits.max_workers,
+                "max_starts_per_day": r.limits.max_starts_per_day,
             })
         });
         write_json_atomic(
@@ -2050,6 +2085,7 @@ impl Core {
                 "cards": cards,
                 "workers": workers,
                 "allowed": allowed,
+                "settings": settings,
                 "shared_dirs": db.grants().unwrap_or_default(),
             }),
         )
@@ -2187,6 +2223,16 @@ impl Core {
                     ),
                 );
             }),
+            Request::ChangeSettings { .. } => {
+                // 承認までに設定が変わっていてもよいよう、今の設定に当て直す
+                let patch = settings::SettingsPatch::from_request(&a.request).unwrap();
+                self.plan_settings(&patch).and_then(|planned| {
+                    let desc = planned.description.clone();
+                    self.apply_settings(db, planned)?;
+                    let _ = db.add_chat(APP_NAME, &format!("設定を変えました。\n{desc}"));
+                    Ok(())
+                })
+            }
             _ => Err(anyhow::anyhow!("この依頼は承認で実行できない")),
         };
         match res {
@@ -2247,6 +2293,9 @@ impl Core {
                 APP_NAME,
                 &format!("作業種別「{name}」の登録を却下しました: {reason}"),
             )?;
+        }
+        if let Request::ChangeSettings { .. } = &a.request {
+            db.add_chat(APP_NAME, &format!("設定の変更を却下しました: {reason}"))?;
         }
         self.notice(
             db,
@@ -2413,9 +2462,13 @@ impl Core {
     /// 設定を保存する（人の操作）。規則ファイルの作業種別（workers）を置き換え、トークンを書く。
     pub fn save_setup(&self, input: SetupInput) -> Result<()> {
         let g = self.inner.lock().unwrap();
-        let db = &g.0;
+        self.save_setup_inner(&g.0, input)
+    }
+
+    /// 作業種別を、規則ファイルの形にして確かめる（書かない）。
+    fn build_workers(&self, work_types: &[WorkType]) -> Result<Vec<banto_core::rules::WorkerRule>> {
         let mut workers: Vec<banto_core::rules::WorkerRule> = Vec::new();
-        for (i, t) in input.work_types.iter().enumerate() {
+        for (i, t) in work_types.iter().enumerate() {
             let name = t.name.trim();
             if name.is_empty() {
                 bail!("{} 行目の作業種別に名前がありません", i + 1);
@@ -2437,6 +2490,21 @@ impl Core {
             }
             workers.push(w);
         }
+        for t in work_types {
+            if t.memory.as_ref().is_some_and(|m| m.len() > MEMORY_LIMIT) {
+                bail!(
+                    "作業種別「{}」の覚え書きが大きすぎます（{}KB まで）",
+                    t.name.trim(),
+                    MEMORY_LIMIT / 1024
+                );
+            }
+        }
+        Ok(workers)
+    }
+
+    /// 設定を保存する（設定の画面と、承認したチャットからの設定の変更）。
+    fn save_setup_inner(&self, db: &Db, input: SetupInput) -> Result<()> {
+        let workers = self.build_workers(&input.work_types)?;
         // 読めない規則ファイルは上書きしない（人が書いた内容を消さないため）
         let mut rules = Rules::load(&self.paths.rules())?;
         rules.workers = workers;
@@ -3059,6 +3127,7 @@ fn describe_request(r: &Request) -> String {
         Request::CardUpdate { card, .. } => format!("カード #{card} の更新"),
         Request::AddWorkType { name, .. } => format!("作業種別「{name}」の登録"),
         Request::ChangeProfile { profile, .. } => format!("プロファイル {profile} の書き換え"),
+        Request::ChangeSettings { .. } => "設定の変更".into(),
     }
 }
 
@@ -3202,5 +3271,6 @@ fn worker_prompt(name: &str, work_type: Option<&str>, common: &str, memory: &str
         .replace("{{memory_rule}}", &rule)
 }
 
+mod settings;
 #[cfg(test)]
 mod tests;
