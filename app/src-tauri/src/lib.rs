@@ -2,6 +2,7 @@
 
 mod core;
 mod db;
+mod prep;
 mod pty;
 mod runtime;
 mod updater;
@@ -84,6 +85,14 @@ async fn archive_cards(
 ) -> CmdResult<usize> {
     let core = app.core.clone();
     let r = blocking(move || core.archive_cards(&cards)).await;
+    let _ = handle.emit("overview-changed", ());
+    r
+}
+
+#[tauri::command]
+async fn delete_card(app: State<'_, App>, handle: AppHandle, card: i64) -> CmdResult<()> {
+    let core = app.core.clone();
+    let r = blocking(move || core.delete_card(card)).await;
     let _ = handle.emit("overview-changed", ());
     r
 }
@@ -244,6 +253,22 @@ async fn term_open(
     let core = app.core.clone();
     let terms = app.terms.clone();
     blocking(move || {
+        // コンテナを準備中なら、その端末につなぐ（準備で求められた入力に答えるため）
+        if let Some(prep) = core.prep_of(&name) {
+            let h1 = handle.clone();
+            return Ok(terms.open_mirror(
+                prep,
+                cols,
+                rows,
+                move |id, bytes| {
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    let _ = h1.emit("term-output", PtyOutput { id, data });
+                },
+                move |id| {
+                    let _ = handle.emit("term-exit", id);
+                },
+            ));
+        }
         let (program, args, cwd) = core.attach_command(&name)?;
         let h1 = handle.clone();
         terms.open(
@@ -475,6 +500,7 @@ pub fn run() {
             set_manager_model,
             archive_cards,
             unarchive_card,
+            delete_card,
             archived_cards,
             card_history,
             start_manager,

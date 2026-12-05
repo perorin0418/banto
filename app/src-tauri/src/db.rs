@@ -152,6 +152,7 @@ impl Db {
         // 前の版で作ったデータベースに、足した列を足す
         for (table, col, ty) in [
             ("cards", "archived_at", "TEXT"),
+            ("cards", "deleted_at", "TEXT"),
             ("sessions", "model", "TEXT"),
             ("sessions", "space", "TEXT"),
             ("sessions", "extra_dirs", "TEXT"),
@@ -192,7 +193,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, title, source, col, assignee, note, created_at, updated_at FROM cards WHERE id = ?1",
+                "SELECT id, title, source, col, assignee, note, created_at, updated_at FROM cards WHERE id = ?1 AND deleted_at IS NULL",
                 [id],
                 row_card,
             )
@@ -202,7 +203,7 @@ impl Db {
     /// かんばんに出すカード（アーカイブしたものを除く）。
     pub fn cards(&self) -> Result<Vec<Card>> {
         let mut st = self.conn.prepare(
-            "SELECT id, title, source, col, assignee, note, created_at, updated_at FROM cards WHERE archived_at IS NULL ORDER BY id",
+            "SELECT id, title, source, col, assignee, note, created_at, updated_at FROM cards WHERE archived_at IS NULL AND deleted_at IS NULL ORDER BY id",
         )?;
         let rows = st.query_map([], row_card)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -211,7 +212,7 @@ impl Db {
     /// アーカイブしたカード（新しくアーカイブしたものから）と、アーカイブした時刻。
     pub fn archived_cards(&self) -> Result<Vec<(Card, String)>> {
         let mut st = self.conn.prepare(
-            "SELECT id, title, source, col, assignee, note, created_at, updated_at, archived_at FROM cards WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, id DESC",
+            "SELECT id, title, source, col, assignee, note, created_at, updated_at, archived_at FROM cards WHERE archived_at IS NOT NULL AND deleted_at IS NULL ORDER BY archived_at DESC, id DESC",
         )?;
         let rows = st.query_map([], |r| Ok((row_card(r)?, r.get(8)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -222,6 +223,22 @@ impl Db {
             .conn
             .prepare("SELECT 1 FROM cards WHERE id = ?1 AND archived_at IS NOT NULL")?
             .exists([id])?)
+    }
+
+    /// カードを削除する（かんばんにもアーカイブにも出さない。記録のために印を付けて残す）。
+    /// そのカードの承認待ちも消す。消したら true。
+    pub fn delete_card(&self, id: i64, actor: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE cards SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, now()],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.conn
+            .execute("DELETE FROM approvals WHERE card = ?1", [id])?;
+        self.card_event(id, actor, "削除した")?;
+        Ok(true)
     }
 
     /// 完了したカードをアーカイブする（完了でないもの・アーカイブ済みのものは変えない）。変えた枚数を返す。
@@ -533,6 +550,31 @@ mod tests {
         assert!(db.unarchive_card(a, "あなた").unwrap());
         assert_eq!(db.cards().unwrap().len(), 2);
         assert!(!db.unarchive_card(a, "あなた").unwrap());
+    }
+
+    #[test]
+    fn delete_card() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.create_card("a", None, Column::WaitingYou, "人").unwrap();
+        let b = db.create_card("b", None, Column::Done, "人").unwrap();
+        db.archive_cards(&[b], "あなた").unwrap();
+        db.add_approval(
+            "manager",
+            &Request::StopWorker {
+                name: "worker-1".into(),
+            },
+            "x",
+            Some(a),
+        )
+        .unwrap();
+        assert!(db.delete_card(a, "あなた").unwrap());
+        assert!(db.delete_card(b, "あなた").unwrap());
+        assert!(!db.delete_card(a, "あなた").unwrap(), "2回目は無い");
+        assert!(db.cards().unwrap().is_empty());
+        assert!(db.archived_cards().unwrap().is_empty());
+        assert!(db.card(a).unwrap().is_none());
+        assert!(db.approvals().unwrap().is_empty());
+        assert!(db.card_events(a).unwrap().iter().any(|e| e.2 == "削除した"));
     }
 
     #[test]

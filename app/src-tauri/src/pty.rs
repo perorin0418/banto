@@ -3,8 +3,11 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::prep::Prep;
 
 use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -15,10 +18,17 @@ struct Term {
     child: Box<dyn Child + Send + Sync>,
 }
 
+/// 準備中のコンテナの端末（banto が持つ疑似端末）につないだ画面。
+struct Mirror {
+    prep: Arc<dyn Prep>,
+    stop: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 pub struct Terminals {
     next: AtomicU32,
     terms: Mutex<HashMap<u32, Term>>,
+    mirrors: Mutex<HashMap<u32, Mirror>>,
 }
 
 impl Terminals {
@@ -78,7 +88,55 @@ impl Terminals {
         Ok(id)
     }
 
+    /// 準備中のコンテナの端末につなぐ。これまでの出力を最初から送り、そのあとは新しい出力を送る。
+    /// 入力は準備の端末に書き込む。準備が終わると on_exit を呼ぶ。
+    pub fn open_mirror(
+        &self,
+        prep: Arc<dyn Prep>,
+        cols: u16,
+        rows: u16,
+        on_output: impl Fn(u32, &[u8]) + Send + 'static,
+        on_exit: impl FnOnce(u32) + Send + 'static,
+    ) -> u32 {
+        prep.resize(cols, rows);
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.mirrors.lock().unwrap().insert(
+            id,
+            Mirror {
+                prep: prep.clone(),
+                stop: stop.clone(),
+            },
+        );
+        std::thread::spawn(move || {
+            let mut pos = 0;
+            loop {
+                let (bytes, total) = prep.output(pos);
+                if !bytes.is_empty() {
+                    on_output(id, &bytes);
+                }
+                pos = total;
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if prep.exit().is_some() {
+                    let (bytes, _) = prep.output(pos);
+                    if !bytes.is_empty() {
+                        on_output(id, &bytes);
+                    }
+                    on_exit(id);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        id
+    }
+
     pub fn write(&self, id: u32, data: &[u8]) -> Result<()> {
+        if let Some(m) = self.mirrors.lock().unwrap().get(&id) {
+            return m.prep.write(data);
+        }
         let mut terms = self.terms.lock().unwrap();
         let t = terms.get_mut(&id).context("その端末はもう閉じている")?;
         t.writer.write_all(data)?;
@@ -87,6 +145,10 @@ impl Terminals {
     }
 
     pub fn resize(&self, id: u32, cols: u16, rows: u16) -> Result<()> {
+        if let Some(m) = self.mirrors.lock().unwrap().get(&id) {
+            m.prep.resize(cols, rows);
+            return Ok(());
+        }
         let terms = self.terms.lock().unwrap();
         let t = terms.get(&id).context("その端末はもう閉じている")?;
         t.master.resize(PtySize {
@@ -100,6 +162,11 @@ impl Terminals {
 
     /// 閉じる（`koya attach` を終わらせるだけで、セッションは動き続ける）。
     pub fn close(&self, id: u32) {
+        // 準備の端末は閉じない（画面を閉じても、準備は続ける）
+        if let Some(m) = self.mirrors.lock().unwrap().remove(&id) {
+            m.stop.store(true, Ordering::Relaxed);
+            return;
+        }
         if let Some(mut t) = self.terms.lock().unwrap().remove(&id) {
             let _ = t.child.kill();
         }

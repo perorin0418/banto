@@ -1,12 +1,17 @@
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use super::*;
+use crate::prep::fake::FakePrep;
 
 #[derive(Clone, Default)]
 struct Fake {
     calls: Arc<Mutex<Vec<String>>>,
     sessions: Arc<Mutex<HashSet<String>>>,
+    /// true なら、コンテナが無いものとして準備（koya run）を始める
+    need_prep: Arc<Mutex<bool>>,
+    /// 最後に始めた準備
+    prep: Arc<Mutex<Option<Arc<FakePrep>>>>,
 }
 
 impl Fake {
@@ -19,10 +24,8 @@ impl Fake {
             .filter(|c| c.starts_with("send "))
             .collect()
     }
-}
-
-impl Runtime for Fake {
-    fn ensure_container(&self, spec: &ContainerSpec) -> Result<String> {
+    /// コンテナを使うときの記録（どのプロファイルで、読むだけか、追加のマウント）。
+    fn record_container(&self, spec: &ContainerSpec) -> Result<String> {
         self.calls
             .lock()
             .unwrap()
@@ -48,6 +51,27 @@ impl Runtime for Fake {
             ));
         }
         Ok(format!("c-{}", spec.profile))
+    }
+}
+
+impl Runtime for Fake {
+    fn running_container(&self, spec: &ContainerSpec) -> Result<Option<String>> {
+        if *self.need_prep.lock().unwrap() {
+            return Ok(None);
+        }
+        self.record_container(spec).map(Some)
+    }
+    fn spawn_prepare(&self, spec: &ContainerSpec) -> Result<Arc<dyn Prep>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("prepare {} at {}", spec.profile, spec.workdir));
+        let p = Arc::new(FakePrep::default());
+        *self.prep.lock().unwrap() = Some(p.clone());
+        Ok(p)
+    }
+    fn prepared_container(&self, spec: &ContainerSpec) -> Result<String> {
+        self.record_container(spec)
     }
     fn exec(&self, container: &str, command: &[String]) -> Result<()> {
         self.calls
@@ -144,7 +168,11 @@ workers:
 impl T {
     fn sbox(&self, name: &str) -> SessionBox {
         let g = self.core.inner.lock().unwrap();
-        SessionBox::new(g.0.session(name).unwrap().unwrap().box_dir)
+        match g.0.session(name).unwrap() {
+            Some(s) => SessionBox::new(s.box_dir),
+            // 準備中なら、準備中の受け取り箱
+            None => g.1.pending.get(name).expect("セッション").sbox.clone(),
+        }
     }
     fn set_state(&self, name: &str, s: State) {
         self.sbox(name).write_status(&Status::now(s, None)).unwrap();
@@ -1284,4 +1312,246 @@ fn common_instructions_and_self_improving_memory() {
     let v = t.core.setup().unwrap();
     assert_eq!(v.common, "日本語で答える");
     assert_eq!(v.work_types[0].memory.as_deref(), Some(m.as_str()));
+}
+
+#[test]
+fn worker_container_prepared_in_attachable_terminal() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("会議資料を確認", "").unwrap();
+    *t.fake.need_prep.lock().unwrap() = true;
+    t.send("manager", t.start_req("worker-1", Some(card)));
+    t.core.tick();
+    // 準備を始め、まだ Claude Code は起動しない
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("prepare banto-dev"))
+    );
+    assert!(
+        !t.fake
+            .calls()
+            .iter()
+            .any(|c| c.contains(" worker-1 ") && c.starts_with("start "))
+    );
+    let view = |t: &T| {
+        t.core
+            .overview()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| s.name == "worker-1")
+    };
+    assert_eq!(view(&t).unwrap().preparing.as_deref(), Some("running"));
+    let col = |t: &T| {
+        t.core
+            .overview()
+            .unwrap()
+            .cards
+            .into_iter()
+            .find(|c| c.id == card)
+            .unwrap()
+            .column
+    };
+    assert_eq!(col(&t), Column::Arranging);
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("worker-1 のコンテナを準備しています"))
+    );
+    // 準備の途中で入力を求められたら、人を呼ぶ
+    let prep = t.fake.prep.lock().unwrap().clone().unwrap();
+    prep.out
+        .lock()
+        .unwrap()
+        .extend_from_slice("koya: CIFS でつなぎます\r\nEXAMPLE\\x のパスワード: ".as_bytes());
+    *prep.idle.lock().unwrap() = std::time::Duration::from_secs(5);
+    let rep = t.core.tick();
+    assert!(
+        rep.alerts
+            .iter()
+            .any(|a| a.title.contains("入力を待っています"))
+    );
+    assert_eq!(view(&t).unwrap().preparing.as_deref(), Some("waiting"));
+    assert_eq!(col(&t), Column::WaitingYou);
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .chat
+            .iter()
+            .any(|c| c.text.contains("「画面」から答えてください")
+                && c.text.contains("のパスワード:"))
+    );
+    // 「画面」からつないで答えられる
+    let p = t.core.prep_of("worker-1").expect("準備の端末");
+    p.write(b"secret\r").unwrap();
+    assert_eq!(&*prep.input.lock().unwrap(), b"secret\r");
+    // 動き出したら、あなた待ちを外す
+    prep.out
+        .lock()
+        .unwrap()
+        .extend_from_slice(b"\r\nmounted\r\n");
+    *prep.idle.lock().unwrap() = std::time::Duration::from_millis(100);
+    t.core.tick();
+    assert_eq!(view(&t).unwrap().preparing.as_deref(), Some("running"));
+    assert_eq!(col(&t), Column::Arranging);
+    // 準備が終わったら、そのまま起動して、最初の指示を置く
+    *prep.exit.lock().unwrap() = Some(true);
+    t.core.tick();
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("start c-banto-dev worker-1"))
+    );
+    assert!(view(&t).unwrap().preparing.is_none());
+    assert_eq!(
+        t.inbox_bodies("worker-1"),
+        vec!["README を直して".to_string()]
+    );
+    assert_eq!(col(&t), Column::Working);
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("worker-1 を起動しました"))
+    );
+    assert!(t.core.prep_of("worker-1").is_none());
+}
+
+#[test]
+fn failed_or_stopped_preparation() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    *t.fake.need_prep.lock().unwrap() = true;
+    // 失敗したら知らせる
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    let prep = t.fake.prep.lock().unwrap().clone().unwrap();
+    prep.out
+        .lock()
+        .unwrap()
+        .extend_from_slice(b"Error: mount error(13): Permission denied\n");
+    *prep.exit.lock().unwrap() = Some(false);
+    let rep = t.core.tick();
+    assert!(
+        rep.alerts
+            .iter()
+            .any(|a| a.title.contains("worker-1 を起動できませんでした"))
+    );
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .chat
+            .iter()
+            .any(|c| c.text.contains("Permission denied"))
+    );
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("worker-1 を起動できませんでした"))
+    );
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .sessions
+            .iter()
+            .all(|s| s.name != "worker-1")
+    );
+    // 準備中に止めると、準備を終わらせる
+    t.send("manager", t.start_req("worker-2", None));
+    t.core.tick();
+    let prep = t.fake.prep.lock().unwrap().clone().unwrap();
+    t.core.stop_session("worker-2").unwrap();
+    assert!(*prep.killed.lock().unwrap());
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .sessions
+            .iter()
+            .all(|s| s.name != "worker-2")
+    );
+    // 同じ名前で二重には起動しない（準備中も数える）
+    t.send("manager", t.start_req("worker-3", None));
+    t.core.tick();
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.name == "worker-3")
+    );
+}
+
+#[test]
+fn manager_prepared_and_chat_waits() {
+    let t = setup("");
+    fs::write(t.core.paths.token(), "tok\n").unwrap();
+    *t.fake.need_prep.lock().unwrap() = true;
+    // 話しかけると manager の準備を始め、言葉は受け取り箱に置いておく
+    t.core.chat_send("おはよう", &[]).unwrap();
+    assert!(t.inbox_bodies("manager").iter().any(|b| b == "おはよう"));
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .chat
+            .iter()
+            .any(|c| c.text == "manager のコンテナを準備しています")
+    );
+    // 準備中に起動し直しても、二重に準備しない
+    assert!(!t.core.ensure_manager().unwrap());
+    let prep = t.fake.prep.lock().unwrap().clone().unwrap();
+    *prep.exit.lock().unwrap() = Some(true);
+    t.core.tick();
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("start c-banto-manager manager"))
+    );
+    assert!(
+        t.core
+            .overview()
+            .unwrap()
+            .chat
+            .iter()
+            .any(|c| c.text == "manager を起動しました")
+    );
+}
+
+#[test]
+fn delete_card_any_column() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let c = t.core.create_card("会議資料", "").unwrap();
+    t.core.move_card(c, Column::WaitingYou).unwrap();
+    t.core.delete_card(c).unwrap();
+    assert!(t.core.overview().unwrap().cards.is_empty());
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("カード #1「会議資料」を削除しました"))
+    );
+    // manager は消したカードを動かせない
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::CardUpdate {
+                card: c,
+                column: Some(Column::Working),
+                assignee: None,
+                note: None,
+            },
+        ),
+    );
+    t.core.tick();
+    assert!(t.core.overview().unwrap().cards.is_empty());
+    assert!(t.core.delete_card(c).is_err());
 }

@@ -4,7 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail};
+
+use crate::prep::{Prep, PtyPrep};
 
 /// コンテナを作るときの指定。
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +34,33 @@ pub struct Mount {
     pub read_only: bool,
 }
 
+/// コンテナを作る koya run の引数（-- true で、作って・動かして、すぐ終わる）。
+fn koya_run_args(spec: &ContainerSpec) -> Vec<String> {
+    let mut args = vec![
+        "run".to_string(),
+        spec.profile.clone(),
+        "--no-session".into(),
+        "-v".into(),
+        format!("{}:/banto", spec.mailbox_dir.display()),
+        "-v".into(),
+        format!("{}:/banto-bin:ro", spec.bin_dir.display()),
+    ];
+    if spec.read_only {
+        args.push("--ro".into());
+    }
+    for m in &spec.mounts {
+        args.push("-v".into());
+        args.push(format!(
+            "{}:{}{}",
+            m.src,
+            m.dst,
+            if m.read_only { ":ro" } else { "" }
+        ));
+    }
+    args.extend(["--".into(), "true".into()]);
+    args
+}
+
 /// ホストのパスを、koya がコンテナの中で使うパスにする。
 /// Windows のパス（D:\a\b）は /d/a/b、ほかはそのまま（koya の決まり。2026-12-05 に Windows のコンテナで確認）。
 pub fn container_path(host: &str) -> String {
@@ -45,7 +76,12 @@ pub fn container_path(host: &str) -> String {
 
 pub trait Runtime: Send + Sync {
     /// コンテナを用意し（無ければ作り、止まっていれば動かす）、名前を返す。
-    fn ensure_container(&self, spec: &ContainerSpec) -> Result<String>;
+    /// 動いていて、そのまま使えるコンテナ（受け取り箱が付いたもの）。無いか止まっていれば None（準備が要る）。
+    fn running_container(&self, spec: &ContainerSpec) -> Result<Option<String>>;
+    /// コンテナの準備（koya run。作る・動かす・イメージのビルド）を、人がつなげる端末の中で始める。
+    fn spawn_prepare(&self, spec: &ContainerSpec) -> Result<Arc<dyn Prep>>;
+    /// 準備が終わったあとのコンテナを探す（受け取り箱が付いているかも確かめる）。
+    fn prepared_container(&self, spec: &ContainerSpec) -> Result<String>;
     /// コンテナの中で、作業ディレクトリをカレントにしてコマンドを実行する。
     fn exec(&self, container: &str, command: &[String]) -> Result<()>;
     /// コンテナの中に、切り離した tmux のセッションを作る。`start_dir` があれば、そこで動かす。
@@ -115,6 +151,16 @@ impl Koya {
         }))
     }
 
+    /// banto の外で作られたコンテナ（受け取り箱が無い）なら、使わない。
+    fn check_mailbox(&self, name: &str, profile: &str) -> Result<()> {
+        if !self.mount_dest_exists(name, "/banto")? {
+            bail!(
+                "コンテナ {name} は受け取り箱を渡さずに作られている。koya rm -f {profile} で消してから、もう一度起動する"
+            );
+        }
+        Ok(())
+    }
+
     fn mount_dest_exists(&self, container: &str, dest: &str) -> Result<bool> {
         let out = self.docker(&[
             "inspect",
@@ -127,41 +173,41 @@ impl Koya {
 }
 
 impl Runtime for Koya {
-    fn ensure_container(&self, spec: &ContainerSpec) -> Result<String> {
+    fn running_container(&self, spec: &ContainerSpec) -> Result<Option<String>> {
+        let Some(name) = self.find_container(&spec.profile, &spec.workdir)? else {
+            return Ok(None);
+        };
+        let running = self
+            .docker(&["inspect", &name, "--format", "{{.State.Running}}"])?
+            .trim()
+            == "true";
+        if !running {
+            return Ok(None);
+        }
+        self.check_mailbox(&name, &spec.profile)?;
+        Ok(Some(name))
+    }
+
+    fn spawn_prepare(&self, spec: &ContainerSpec) -> Result<Arc<dyn Prep>> {
         if !Path::new(&spec.workdir).is_dir() {
             bail!("作業ディレクトリ {} がない", spec.workdir);
         }
-        let mbox = format!("{}:/banto", spec.mailbox_dir.display());
-        let bin = format!("{}:/banto-bin:ro", spec.bin_dir.display());
-        let mut args = vec![
-            "run".to_string(),
-            spec.profile.clone(),
-            "--no-session".into(),
-            "-v".into(),
-            mbox,
-            "-v".into(),
-            bin,
-        ];
-        if spec.read_only {
-            args.push("--ro".into());
-        }
-        for m in &spec.mounts {
-            args.push("-v".into());
-            args.push(format!(
-                "{}:{}{}",
-                m.src,
-                m.dst,
-                if m.read_only { ":ro" } else { "" }
-            ));
-        }
-        args.extend(["--".into(), "true".into()]);
-        run(new_command(&self.koya)
-            .args(&args)
-            .current_dir(&spec.workdir)
-            // koya は PWD が無いと、リンクを解決したパスを作業ディレクトリにする
-            .env("PWD", &spec.workdir)
-            .env("KOYA_NO_UPDATE_CHECK", "1"))
-        .with_context(|| format!("koya run {} に失敗した", spec.profile))?;
+        let args = koya_run_args(spec);
+        let prep = PtyPrep::spawn(
+            &self.koya,
+            &args,
+            &spec.workdir,
+            &[
+                // koya は PWD が無いと、リンクを解決したパスを作業ディレクトリにする
+                ("PWD", spec.workdir.as_str()),
+                ("KOYA_NO_UPDATE_CHECK", "1"),
+            ],
+        )
+        .with_context(|| format!("koya run {} を始められない", spec.profile))?;
+        Ok(prep)
+    }
+
+    fn prepared_container(&self, spec: &ContainerSpec) -> Result<String> {
         let name = self
             .find_container(&spec.profile, &spec.workdir)?
             .with_context(|| {
@@ -170,12 +216,7 @@ impl Runtime for Koya {
                     spec.profile, spec.workdir
                 )
             })?;
-        if !self.mount_dest_exists(&name, "/banto")? {
-            bail!(
-                "コンテナ {name} は受け取り箱を渡さずに作られている。koya rm -f {} で消してから、もう一度起動する",
-                spec.profile
-            );
-        }
+        self.check_mailbox(&name, &spec.profile)?;
         Ok(name)
     }
 

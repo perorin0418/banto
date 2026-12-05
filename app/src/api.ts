@@ -31,6 +31,8 @@ export interface SessionView {
   detail: string | null;
   unread: number;
   model: string | null;
+  /** コンテナを準備中なら running（進んでいる）か waiting（あなたの入力を待っているらしい） */
+  preparing: "running" | "waiting" | null;
 }
 
 export interface Approval {
@@ -117,6 +119,8 @@ export const api = {
   /** 完了したカードをアーカイブする。空の配列なら、完了の列をすべて。 */
   archiveCards: (cards: number[]) => invoke<number>("archive_cards", { cards }),
   unarchiveCard: (card: number) => invoke<void>("unarchive_card", { card }),
+  /** カードを削除する（完了でなくても。かんばんにもアーカイブにも出なくなる） */
+  deleteCard: (card: number) => invoke<void>("delete_card", { card }),
   archivedCards: () => invoke<ArchivedCard[]>("archived_cards"),
   cardHistory: (card: number) => invoke<[string, string, string][]>("card_history", { card }),
   startManager: () => invoke<void>("start_manager"),

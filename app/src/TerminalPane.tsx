@@ -31,22 +31,31 @@ export function TerminalPane({ name, onClose }: { name: string; onClose: () => v
 
     let id: number | null = null;
     let disposed = false;
+    // 端末の番号が分かる前に届いた出力と終わりの知らせ（準備中の端末は、つないだ直後にこれまでの出力をまとめて送ってくる）
+    const early: { id: number; data: string }[] = [];
+    const earlyExit = new Set<number>();
     const unlisten: Promise<() => void>[] = [
       onTermOutput((p) => {
-        if (p.id === id) term.write(decode(p.data));
+        if (id === null) early.push(p);
+        else if (p.id === id) term.write(decode(p.data));
       }),
       onTermExit((x) => {
-        if (x === id) setEnded(true);
+        if (id === null) earlyExit.add(x);
+        else if (x === id) setEnded(true);
       }),
     ];
-    api
-      .termOpen(name, term.cols, term.rows)
+    // 出力を受け取る準備ができてから開く（最初の出力を取りこぼさないため）
+    Promise.all(unlisten)
+      .then(() => api.termOpen(name, term.cols, term.rows))
       .then((x) => {
         if (disposed) {
           api.termClose(x);
           return;
         }
         id = x;
+        for (const p of early) if (p.id === x) term.write(decode(p.data));
+        early.length = 0;
+        if (earlyExit.has(x)) setEnded(true);
         term.focus();
       })
       .catch((e) => setError(String(e)));

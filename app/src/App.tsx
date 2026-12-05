@@ -180,6 +180,7 @@ export default function App() {
   const [sendKey, setSendKey] = useSendKey();
   const [setupOpen, setSetupOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveRev, setArchiveRev] = useState(0);
   const [update, setUpdate] = useState<UpdateState | null>(null);
   useEffect(() => {
     const load = () => api.updateState().then(setUpdate).catch(() => {});
@@ -242,7 +243,11 @@ export default function App() {
   }
   const manager = live.get("manager");
   // あなた待ち: 「あなた待ち」の列のカードと、カードの無い承認待ち（チャットに出る作業種別の登録など）
-  const waiting = ov.cards.filter((c) => c.column === "waiting_you").length + ov.approvals.filter((a) => a.card === null).length;
+  const waiting =
+    ov.cards.filter((c) => c.column === "waiting_you").length +
+    ov.approvals.filter((a) => a.card === null).length +
+    // カードの無い準備（manager など）の入力待ち。カードがあれば、そのカードが「あなた待ち」に入っている
+    ov.sessions.filter((s) => s.preparing === "waiting" && s.card === null).length;
 
   return (
     <div className="app">
@@ -424,11 +429,20 @@ export default function App() {
         </aside>
       </main>
 
-      {archiveOpen && <ArchiveDialog onClose={() => setArchiveOpen(false)} onOpen={setDetail} onChanged={refresh} />}
+      {archiveOpen && <ArchiveDialog rev={archiveRev} onClose={() => setArchiveOpen(false)} onOpen={setDetail} onChanged={refresh} />}
       {setupOpen && (
         <SetupDialog onClose={() => setSetupOpen(false)} onSaved={refresh} sendKey={sendKey} onSendKey={setSendKey} />
       )}
-      {detail && <CardDialog card={detail} onClose={() => setDetail(null)} />}
+      {detail && (
+        <CardDialog
+          card={detail}
+          onClose={() => setDetail(null)}
+          onDeleted={() => {
+            setArchiveRev((n) => n + 1);
+            refresh();
+          }}
+        />
+      )}
       {ask && <AskDialog ask={ask} onClose={() => setAsk(null)} onError={setError} after={refresh} />}
       {term && <TerminalPane name={term} onClose={() => setTerm(null)} />}
     </div>
@@ -517,7 +531,12 @@ function Column(props: {
                   <button className="btn small ghost" onClick={() => props.onArchive([c.id])}>アーカイブ</button>
                 )}
                 {worker && (
-                  <button className="btn small ghost" onClick={() => props.onTerm(worker.name)}>画面</button>
+                  <button
+                    className={`btn small ${worker.preparing === "waiting" ? "primary" : "ghost"}`}
+                    onClick={() => props.onTerm(worker.name)}
+                  >
+                    {worker.preparing === "waiting" ? "画面で答える" : "画面"}
+                  </button>
                 )}
               </div>
             </article>
@@ -530,9 +549,9 @@ function Column(props: {
 
 function SessionRow({ s, onTerm, onStop }: { s: SessionView; onTerm: () => void; onStop: () => void }) {
   return (
-    <li className="session">
+    <li className={`session${s.preparing === "waiting" ? " needs-you" : ""}`}>
       <div className="session-line">
-        <span className={`dot state-${s.state ?? "start"}`} />
+        <span className={`dot state-${s.preparing === "waiting" ? "waiting" : (s.state ?? "start")}`} />
         <strong>{s.name}</strong>
         <span className="muted">{s.state_label}</span>
         {s.unread > 0 && <span className="pill small">未読 {s.unread}</span>}
@@ -544,7 +563,13 @@ function SessionRow({ s, onTerm, onStop }: { s: SessionView; onTerm: () => void;
         {s.card !== null && ` ・ #${s.card}`}
       </div>
       <div className="session-actions">
-        <button className="btn small" onClick={onTerm}>画面</button>
+        <button
+          className={`btn small${s.preparing === "waiting" ? " primary" : ""}`}
+          onClick={onTerm}
+          title={s.preparing ? "コンテナの準備（koya run）の端末につなぐ。聞かれたことに答えられる" : "セッションの画面につなぐ"}
+        >
+          {s.preparing === "waiting" ? "画面で答える" : "画面"}
+        </button>
         <button className="btn small danger" onClick={onStop}>止める</button>
       </div>
     </li>
@@ -1054,14 +1079,14 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
 }
 
 /** アーカイブしたカードの一覧。戻すと完了の列に出る。 */
-function ArchiveDialog(props: { onClose: () => void; onOpen: (c: Card) => void; onChanged: () => void }) {
+function ArchiveDialog(props: { rev: number; onClose: () => void; onOpen: (c: Card) => void; onChanged: () => void }) {
   const [cards, setCards] = useState<ArchivedCard[] | null>(null);
   const [q, setQ] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const load = useCallback(() => {
     api.archivedCards().then(setCards).catch((e) => setErr(String(e)));
   }, []);
-  useEffect(load, [load]);
+  useEffect(load, [load, props.rev]);
   const shown = (cards ?? []).filter((c) => !q.trim() || `${c.title} ${c.note ?? ""} ${c.assignee ?? ""}`.includes(q.trim()));
   return (
     <Modal title={`アーカイブ（${cards?.length ?? 0}）`} onClose={props.onClose} wide>
@@ -1106,8 +1131,10 @@ function ArchiveDialog(props: { onClose: () => void; onOpen: (c: Card) => void; 
   );
 }
 
-function CardDialog({ card, onClose }: { card: Card; onClose: () => void }) {
+function CardDialog({ card, onClose, onDeleted }: { card: Card; onClose: () => void; onDeleted: () => void }) {
   const [hist, setHist] = useState<[string, string, string][] | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     api.cardHistory(card.id).then(setHist).catch(() => setHist([]));
   }, [card.id]);
@@ -1122,8 +1149,38 @@ function CardDialog({ card, onClose }: { card: Card; onClose: () => void }) {
           </li>
         ))}
       </ol>
+      {err && <p className="form-error">{err}</p>}
+      {confirm && (
+        <p className="form-error">
+          カード #{card.id} を削除します。かんばんにもアーカイブにも出なくなり、戻せません。manager には削除したことを知らせます。
+        </p>
+      )}
       <div className="modal-actions">
-        <button className="btn" onClick={onClose}>閉じる</button>
+        {confirm ? (
+          <>
+            <button className="btn" onClick={() => setConfirm(false)}>やめる</button>
+            <button
+              className="btn danger-solid"
+              onClick={async () => {
+                try {
+                  await api.deleteCard(card.id);
+                  onDeleted();
+                  onClose();
+                } catch (e) {
+                  setErr(String(e));
+                }
+              }}
+            >
+              削除する
+            </button>
+          </>
+        ) : (
+          <>
+            <button className="btn danger" onClick={() => setConfirm(true)}>削除</button>
+            <span className="spacer" />
+            <button className="btn" onClick={onClose}>閉じる</button>
+          </>
+        )}
       </div>
     </Modal>
   );

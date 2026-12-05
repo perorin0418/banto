@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use banto_core::mailbox::write_json_atomic;
@@ -18,6 +18,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::db::{Approval, Card, ChatEntry, Db, LogEntry, SessionRow};
+use crate::prep::Prep;
 use crate::runtime::{ContainerSpec, Mount, Runtime, container_path, same_path};
 
 /// ホスト側のディレクトリ（設計書 4.2）。
@@ -192,6 +193,8 @@ pub struct SessionView {
     pub detail: Option<String>,
     pub unread: usize,
     pub model: Option<String>,
+    /// コンテナを準備中なら running（進んでいる）か waiting（人の入力を待っているらしい）
+    pub preparing: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -307,8 +310,64 @@ struct Mem {
     /// 起動したばかりで、起動の引数で渡した最初の「受け取り箱を確認して」をまだ処理していないセッションと、起動した時刻。
     /// この間は知らせない（同じ言葉が2回入るのを防ぐ）。
     starting: HashMap<String, DateTime<Local>>,
+    /// コンテナを準備中のセッション（準備が終わったら起動する）
+    pending: HashMap<String, Pending>,
     ticks: u64,
     rules_error: Option<String>,
+}
+
+/// 起動のあとにすること。
+#[derive(Debug, Clone)]
+enum After {
+    /// manager: 起動したことをチャットに出す
+    Manager,
+    /// ワーカー: 最初の指示を置き、カードを動かし、依頼した人に知らせる
+    Worker {
+        instruction: String,
+        requester: Option<String>,
+    },
+}
+
+/// 起動の指定（準備のあとに続きをするため、持ち物にしておく）。
+#[derive(Debug, Clone)]
+struct Launch {
+    name: String,
+    role: String,
+    profile: String,
+    workdir: String,
+    skip_permissions: bool,
+    card: Option<i64>,
+    model: Option<String>,
+    extra_dirs: Vec<String>,
+    after: After,
+}
+
+impl Launch {
+    fn requester(&self) -> Option<String> {
+        match &self.after {
+            After::Worker { requester, .. } => requester.clone(),
+            After::Manager => None,
+        }
+    }
+}
+
+/// コンテナを準備中のセッション。
+struct Pending {
+    launch: Launch,
+    spec: ContainerSpec,
+    space: Option<String>,
+    sbox: SessionBox,
+    work_type: Option<String>,
+    prep: Arc<dyn Prep>,
+    /// 入力を待っているとして、人を呼んだか
+    waiting: bool,
+}
+
+/// 起動の結果。
+#[derive(Debug, PartialEq)]
+enum Begun {
+    Started,
+    Preparing,
 }
 
 pub struct Core {
@@ -377,45 +436,41 @@ impl Core {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_session(
-        &self,
-        db: &Db,
-        mem: &mut Mem,
-        name: &str,
-        role: &str,
-        profile: &str,
-        workdir: &str,
-        skip_permissions: bool,
-        card: Option<i64>,
-        model: Option<&str>,
-        extra_dirs: &[String],
-    ) -> Result<()> {
+    /// セッションを起動する。コンテナが動いていればすぐ起動し、なければ準備（koya run）を
+    /// 人がつなげる端末の中で始めて、準備が終わったら配達係が続きをする（設計書 4.6.3）。
+    fn start_session(&self, db: &Db, mem: &mut Mem, l: Launch) -> Result<Begun> {
+        let (name, role, profile, workdir) = (
+            l.name.as_str(),
+            l.role.as_str(),
+            l.profile.as_str(),
+            l.workdir.as_str(),
+        );
         if !valid_name(name) {
             bail!("セッション名 {name} は使えない（英数字とハイフンだけ）");
         }
-        if let Some(m) = model
+        if let Some(m) = &l.model
             && !valid_model(m)
         {
             bail!("モデル {m} は使えない（英数字と . - _ [ ] だけ）");
         }
-        if db.session(name)?.is_some_and(|s| s.ended_at.is_none()) {
+        if db.session(name)?.is_some_and(|s| s.ended_at.is_none()) || mem.pending.contains_key(name)
+        {
             bail!("{name} はもう動いている");
         }
         // 追加のフォルダーを見せるときは、このワーカー専用のコンテナを作る。
         // koya のマウントはコンテナを作るときにしか足せず、コンテナは「プロファイル × カレントディレクトリ」ごとに1つなので、
         // 空のフォルダー（space）をカレントディレクトリにし、作業ディレクトリと追加のフォルダーを -v で渡す。
-        let space = if extra_dirs.is_empty() {
+        let space = if l.extra_dirs.is_empty() {
             None
         } else {
             let d = self.paths.spaces().join(format!(
                 "{name}-{}",
-                short_hash(&format!("{workdir}|{}|{}", extra_dirs.join("|"), now()))
+                short_hash(&format!("{workdir}|{}|{}", l.extra_dirs.join("|"), now()))
             ));
             fs::create_dir_all(&d).with_context(|| format!("{} を作れない", d.display()))?;
             Some(d.display().to_string())
         };
-        let koya_dir = space.as_deref().unwrap_or(workdir);
+        let koya_dir = space.as_deref().unwrap_or(workdir).to_string();
         let mut mounts = Vec::new();
         if space.is_some() {
             mounts.push(Mount {
@@ -423,7 +478,7 @@ impl Core {
                 dst: container_path(workdir),
                 read_only: role == "manager",
             });
-            for d in extra_dirs {
+            for d in &l.extra_dirs {
                 mounts.push(Mount {
                     src: d.clone(),
                     dst: container_path(d),
@@ -431,7 +486,7 @@ impl Core {
                 });
             }
         }
-        let key = Core::container_key(role, profile, koya_dir);
+        let key = Core::container_key(role, profile, &koya_dir);
         let mailbox_dir = self.paths.mailbox().join(&key);
         let sbox = SessionBox::new(mailbox_dir.join(name));
         sbox.create()?;
@@ -465,16 +520,65 @@ impl Core {
             let _ = fs::remove_file(sbox.root().join(MEMORY_BASE));
             None
         };
-        write_session_files(&sbox, name, role, skip_permissions, prompt.as_deref())?;
+        write_session_files(&sbox, name, role, l.skip_permissions, prompt.as_deref())?;
 
-        let container = self.runtime.ensure_container(&ContainerSpec {
+        let spec = ContainerSpec {
             profile: profile.into(),
-            workdir: koya_dir.into(),
+            workdir: koya_dir,
             mailbox_dir,
             bin_dir: self.paths.bin(),
             read_only: role == "manager",
             mounts,
-        })?;
+        };
+        if let Some(container) = self.runtime.running_container(&spec)? {
+            self.finish_session(db, mem, &l, container, space, &sbox, work_type)?;
+            return Ok(Begun::Started);
+        }
+        let prep = match self.runtime.spawn_prepare(&spec) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(sp) = &space {
+                    let _ = fs::remove_dir_all(sp);
+                }
+                return Err(e);
+            }
+        };
+        db.log(&format!(
+            "{name} のコンテナを準備している（{profile}・{workdir}）"
+        ))?;
+        mem.pending.insert(
+            name.to_string(),
+            Pending {
+                launch: l,
+                spec,
+                space,
+                sbox,
+                work_type,
+                prep,
+                waiting: false,
+            },
+        );
+        Ok(Begun::Preparing)
+    }
+
+    /// コンテナが用意できたあとの続き: 初回の確認を済ませ、Claude Code を起動し、記録し、起動の後にすることをする。
+    #[allow(clippy::too_many_arguments)]
+    fn finish_session(
+        &self,
+        db: &Db,
+        mem: &mut Mem,
+        l: &Launch,
+        container: String,
+        space: Option<String>,
+        sbox: &SessionBox,
+        work_type: Option<String>,
+    ) -> Result<()> {
+        let (name, role, profile, workdir) = (
+            l.name.as_str(),
+            l.role.as_str(),
+            l.profile.as_str(),
+            l.workdir.as_str(),
+        );
         // 初回の確認（テーマ・フォルダーの信頼）で止まらないようにする。
         let mut prepare = vec![MAILBOX_BIN.to_string(), "prepare".to_string()];
         let start_dir = space.as_ref().map(|_| container_path(workdir));
@@ -482,7 +586,7 @@ impl Core {
             prepare.push(d.clone());
         }
         self.runtime.exec(&container, &prepare)?;
-        let mut cmd = session_command(name, role, skip_permissions, model);
+        let mut cmd = session_command(name, role, l.skip_permissions, l.model.as_deref());
         // トークンは、受け取り箱の .secrets（その場で消す）から読ませる。
         // コマンドの引数に入れると、コンテナの中のプロセス一覧（tmux のサーバーのコマンドライン）に残るため。
         let secrets = sbox.root().join(SECRETS_FILE);
@@ -514,12 +618,12 @@ impl Core {
             workdir: workdir.into(),
             container,
             box_dir: sbox.root().display().to_string(),
-            card,
+            card: l.card,
             started_at: now().format("%Y-%m-%d %H:%M:%S").to_string(),
             ended_at: None,
-            model: model.map(str::to_string),
+            model: l.model.clone(),
             space,
-            extra_dirs: (!extra_dirs.is_empty()).then(|| extra_dirs.join("\n")),
+            extra_dirs: (!l.extra_dirs.is_empty()).then(|| l.extra_dirs.join("\n")),
             work_type,
         })?;
         if role == "worker" {
@@ -529,7 +633,241 @@ impl Core {
         mem.nudges.remove(name);
         mem.starting.insert(name.to_string(), now());
         db.log(&format!("{name} を起動した（{profile}・{workdir}）"))?;
+
+        match &l.after {
+            After::Manager => {
+                db.add_chat(APP_NAME, "manager を起動しました")?;
+                self.write_board(db)?;
+            }
+            After::Worker {
+                instruction,
+                requester,
+            } => {
+                // 追加で見せたフォルダーは、コンテナの中のどこにあるかを指示に書き足す
+                let instruction = if l.extra_dirs.is_empty() {
+                    instruction.clone()
+                } else {
+                    let list: Vec<String> = l
+                        .extra_dirs
+                        .iter()
+                        .map(|d| format!("- {}", container_path(d)))
+                        .collect();
+                    format!(
+                        "{instruction}\n\n（banto より）作業ディレクトリのほかに、次のフォルダーを読むだけで見られます:\n{}",
+                        list.join("\n")
+                    )
+                };
+                sbox.put_inbox(&Message::message("manager", name, &instruction, l.card))?;
+                if let Some(c) = l.card {
+                    set_card(
+                        db,
+                        mem,
+                        c,
+                        Some(Column::Working),
+                        Some(name),
+                        None,
+                        APP_NAME,
+                    )?;
+                }
+                if let Some(r) = requester {
+                    let m = l.model.as_deref().unwrap_or("既定");
+                    self.notice(
+                        db,
+                        r,
+                        &format!("{name} を起動しました（モデル: {m}）"),
+                        l.card,
+                    )?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// 準備中のセッションを進める（配達係から1秒ごと）。終わったら続きをし、失敗したら知らせ、入力を待っていれば人を呼ぶ。
+    fn advance_pending(&self, db: &Db, mem: &mut Mem, rep: &mut TickReport) -> Result<()> {
+        let names: Vec<String> = mem.pending.keys().cloned().collect();
+        for name in names {
+            let (exit, waiting_now, was_waiting, idle) = {
+                let p = &mem.pending[&name];
+                (
+                    p.prep.exit(),
+                    crate::prep::looks_waiting(p.prep.as_ref()),
+                    p.waiting,
+                    p.prep.idle_for(),
+                )
+            };
+            match exit {
+                Some(true) => {
+                    let p = mem.pending.remove(&name).expect("準備中");
+                    rep.changed = true;
+                    let res = self.runtime.prepared_container(&p.spec).and_then(|c| {
+                        self.finish_session(
+                            db,
+                            mem,
+                            &p.launch,
+                            c,
+                            p.space.clone(),
+                            &p.sbox,
+                            p.work_type.clone(),
+                        )
+                    });
+                    if let Err(e) = res {
+                        self.fail_start(db, mem, &p, &format!("{e:#}"), rep)?;
+                    }
+                }
+                Some(false) => {
+                    let p = mem.pending.remove(&name).expect("準備中");
+                    rep.changed = true;
+                    let tail = crate::prep::tail_text(p.prep.as_ref(), 12);
+                    self.fail_start(
+                        db,
+                        mem,
+                        &p,
+                        &format!("コンテナの準備に失敗しました。\n{tail}"),
+                        rep,
+                    )?;
+                }
+                None if waiting_now && !was_waiting => {
+                    rep.changed = true;
+                    let (card, requester, tail) = {
+                        let p = mem.pending.get_mut(&name).expect("準備中");
+                        p.waiting = true;
+                        (
+                            p.launch.card,
+                            p.launch.requester(),
+                            crate::prep::tail_text(p.prep.as_ref(), 6),
+                        )
+                    };
+                    let last = tail.lines().last().unwrap_or("").to_string();
+                    rep.alerts.push(Alert {
+                        title: format!("{name} の準備が、あなたの入力を待っています"),
+                        body: last.clone(),
+                    });
+                    db.add_chat(
+                        APP_NAME,
+                        &format!(
+                            "{name} のコンテナの準備が、入力を待っているようです。「様子」タブの {name} の「画面」から答えてください。\n\n{tail}"
+                        ),
+                    )?;
+                    db.log(&format!("{name} の準備が入力を待っている: {last}"))?;
+                    if let Some(c) = card {
+                        set_card(
+                            db,
+                            mem,
+                            c,
+                            Some(Column::WaitingYou),
+                            None,
+                            Some(&format!("{name} の準備で入力待ち: {last}")),
+                            APP_NAME,
+                        )?;
+                    }
+                    if let Some(r) = requester {
+                        self.notice(
+                            db,
+                            &r,
+                            &format!("{name} のコンテナの準備が、主人の入力を待っています（{last}）。主人に画面から答えてもらっています"),
+                            card,
+                        )?;
+                    }
+                }
+                None if was_waiting
+                    && !waiting_now
+                    && idle < Duration::seconds(2).to_std().unwrap() =>
+                {
+                    // 入力をもらって、準備が動き出した
+                    rep.changed = true;
+                    let card = {
+                        let p = mem.pending.get_mut(&name).expect("準備中");
+                        p.waiting = false;
+                        p.launch.card
+                    };
+                    db.log(&format!("{name} の準備が動き出した"))?;
+                    if let Some(c) = card {
+                        set_card(
+                            db,
+                            mem,
+                            c,
+                            Some(Column::Arranging),
+                            None,
+                            Some(&format!("{name} のコンテナを準備中")),
+                            APP_NAME,
+                        )?;
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// 起動できなかったことを知らせ、作りかけのものを片付ける。
+    fn fail_start(
+        &self,
+        db: &Db,
+        mem: &mut Mem,
+        p: &Pending,
+        reason: &str,
+        rep: &mut TickReport,
+    ) -> Result<()> {
+        let name = &p.launch.name;
+        db.log(&format!("{name} を起動できなかった: {reason}"))?;
+        db.add_chat(
+            APP_NAME,
+            &format!("{name} を起動できませんでした: {reason}"),
+        )?;
+        rep.alerts.push(Alert {
+            title: format!("{name} を起動できませんでした"),
+            body: reason.lines().last().unwrap_or("").to_string(),
+        });
+        if let Some(c) = p.launch.card {
+            set_card(
+                db,
+                mem,
+                c,
+                Some(Column::WaitingYou),
+                None,
+                Some(&format!("{name} を起動できなかった")),
+                APP_NAME,
+            )?;
+        }
+        if let Some(r) = p.launch.requester() {
+            self.notice(
+                db,
+                &r,
+                &format!("{name} を起動できませんでした: {reason}"),
+                p.launch.card,
+            )?;
+        }
+        if let Some(sp) = &p.space {
+            let _ = self.runtime.remove_container(&p.launch.profile, sp);
+            let _ = fs::remove_dir_all(sp);
+        }
+        Ok(())
+    }
+
+    /// 準備中のセッションを止める（人か manager の操作）。止めたら true。
+    fn stop_pending(&self, db: &Db, mem: &mut Mem, name: &str, who: &str) -> Result<bool> {
+        let Some(p) = mem.pending.remove(name) else {
+            return Ok(false);
+        };
+        p.prep.kill();
+        if let Some(sp) = &p.space {
+            let _ = self.runtime.remove_container(&p.launch.profile, sp);
+            let _ = fs::remove_dir_all(sp);
+        }
+        db.log(&format!("{who}が準備中の {name} を止めた"))?;
+        Ok(true)
+    }
+
+    /// 準備中のセッションの端末（「画面」でつなぐため）。
+    pub fn prep_of(&self, name: &str) -> Option<Arc<dyn Prep>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .1
+            .pending
+            .get(name)
+            .map(|p| p.prep.clone())
     }
 
     /// ワーカーが書き足した覚え書きを、作業種別の覚え書きに取り込む（失敗は記録だけ）。
@@ -668,6 +1006,9 @@ impl Core {
     pub fn ensure_manager(&self) -> Result<bool> {
         let mut g = self.inner.lock().unwrap();
         let (db, mem) = &mut *g;
+        if mem.pending.contains_key("manager") {
+            return Ok(false);
+        }
         if let Some(s) = db.session("manager")?.filter(|s| s.ended_at.is_none()) {
             if self
                 .runtime
@@ -683,27 +1024,30 @@ impl Core {
             db.log("トークンが無いので、manager を自動では起動しなかった")?;
             return Ok(false);
         }
-        self.start_manager_session(db, mem)?;
-        db.add_chat(APP_NAME, "manager を起動しました")?;
-        self.write_board(db)?;
+        if self.start_manager_session(db, mem)? == Begun::Preparing {
+            db.add_chat(APP_NAME, "manager のコンテナを準備しています")?;
+        }
         Ok(true)
     }
 
     /// manager のセッションを作る（規則ファイルのプロファイル・モデルで）。
-    fn start_manager_session(&self, db: &Db, mem: &mut Mem) -> Result<()> {
+    fn start_manager_session(&self, db: &Db, mem: &mut Mem) -> Result<Begun> {
         let rules = self.rules(mem);
         let workdir = self.manager_workdir(&rules)?;
         self.start_session(
             db,
             mem,
-            "manager",
-            "manager",
-            &rules.manager.profile,
-            &workdir,
-            false,
-            None,
-            rules.manager.model.as_deref(),
-            &[],
+            Launch {
+                name: "manager".into(),
+                role: "manager".into(),
+                profile: rules.manager.profile.clone(),
+                workdir,
+                skip_permissions: false,
+                card: None,
+                model: rules.manager.model.clone(),
+                extra_dirs: vec![],
+                after: After::Manager,
+            },
         )
     }
 
@@ -711,8 +1055,9 @@ impl Core {
     pub fn start_manager(&self) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let (db, mem) = &mut *g;
-        self.start_manager_session(db, mem)?;
-        self.write_board(db)?;
+        if self.start_manager_session(db, mem)? == Begun::Preparing {
+            db.add_chat(APP_NAME, "manager のコンテナを準備しています")?;
+        }
         Ok(())
     }
 
@@ -729,51 +1074,48 @@ impl Core {
         skip_permissions: bool,
         model: Option<&str>,
         extra_dirs: &[String],
-    ) -> Result<()> {
-        self.start_session(
+        requester: Option<&str>,
+    ) -> Result<Begun> {
+        let begun = self.start_session(
             db,
             mem,
-            name,
-            "worker",
-            profile,
-            workdir,
-            skip_permissions,
-            card,
-            model,
-            extra_dirs,
+            Launch {
+                name: name.into(),
+                role: "worker".into(),
+                profile: profile.into(),
+                workdir: workdir.into(),
+                skip_permissions,
+                card,
+                model: model.map(str::to_string),
+                extra_dirs: extra_dirs.to_vec(),
+                after: After::Worker {
+                    instruction: instruction.into(),
+                    requester: requester.map(str::to_string),
+                },
+            },
         )?;
-        let s = db.session(name)?.expect("起動したセッション");
-        // 追加で見せたフォルダーは、コンテナの中のどこにあるかを指示に書き足す
-        let instruction = if extra_dirs.is_empty() {
-            instruction.to_string()
-        } else {
-            let list: Vec<String> = extra_dirs
-                .iter()
-                .map(|d| format!("- {}", container_path(d)))
-                .collect();
-            format!(
-                "{instruction}\n\n（banto より）作業ディレクトリのほかに、次のフォルダーを読むだけで見られます:\n{}",
-                list.join("\n")
-            )
-        };
-        SessionBox::new(&s.box_dir).put_inbox(&Message::message(
-            "manager",
-            name,
-            &instruction,
-            card,
-        ))?;
-        if let Some(c) = card {
-            set_card(
-                db,
-                mem,
-                c,
-                Some(Column::Working),
-                Some(name),
-                None,
-                APP_NAME,
-            )?;
+        if begun == Begun::Preparing {
+            if let Some(c) = card {
+                set_card(
+                    db,
+                    mem,
+                    c,
+                    Some(Column::Arranging),
+                    Some(name),
+                    Some(&format!("{name} のコンテナを準備中")),
+                    APP_NAME,
+                )?;
+            }
+            if let Some(r) = requester {
+                self.notice(
+                    db,
+                    r,
+                    &format!("{name} のコンテナを準備しています。終わったら起動します（人の入力が要るときは、主人を呼びます）"),
+                    card,
+                )?;
+            }
         }
-        Ok(())
+        Ok(begun)
     }
 
     // ------------------------------------------------------------------
@@ -796,6 +1138,7 @@ impl Core {
 
     fn tick_inner(&self, db: &Db, mem: &mut Mem, rep: &mut TickReport) -> Result<()> {
         mem.ticks += 1;
+        self.advance_pending(db, mem, rep)?;
         let rules = self.rules(mem);
         let sessions = db.live_sessions()?;
 
@@ -834,6 +1177,12 @@ impl Core {
     fn notice(&self, db: &Db, to: &str, body: &str, card: Option<i64>) -> Result<()> {
         if let Some(s) = db.session(to)?.filter(|s| s.ended_at.is_none()) {
             SessionBox::new(&s.box_dir).put_inbox(&Message::notice(to, body, card))?;
+        } else if to == "manager" {
+            // manager が準備中なら、受け取り箱はもうあるので置いておく（起動したら読む）
+            let b = SessionBox::new(self.paths.mailbox().join("manager").join("manager"));
+            if b.root().is_dir() {
+                b.put_inbox(&Message::notice(to, body, card))?;
+            }
         }
         Ok(())
     }
@@ -1007,11 +1356,17 @@ impl Core {
                 model,
                 extra_dirs,
             } => {
+                // 準備中のワーカーも、動いている数に数える
                 let running = db
                     .live_sessions()?
                     .iter()
                     .filter(|s| s.role == "worker")
-                    .count();
+                    .count()
+                    + mem
+                        .pending
+                        .values()
+                        .filter(|p| p.launch.role == "worker")
+                        .count();
                 // 追加のフォルダーは、主人がチャットで見せたものだけそのまま。ほかは主人の判断に回す
                 let extra_denied = self.check_extra_dirs(db, extra_dirs)?;
                 let checked = rules
@@ -1036,15 +1391,9 @@ impl Core {
                             skip,
                             model.as_deref(),
                             extra_dirs,
+                            Some(from),
                         )
                         .with_context(|| format!("{name} を起動できませんでした"))?;
-                        let m = model.as_deref().unwrap_or("既定");
-                        self.notice(
-                            db,
-                            from,
-                            &format!("{name} を起動しました（モデル: {m}）"),
-                            *card,
-                        )?;
                     }
                     Err(Denied(reason)) => {
                         self.ask_human(db, mem, from, &req, &reason, *card, rep)?
@@ -1052,6 +1401,10 @@ impl Core {
                 }
             }
             Request::StopWorker { name } => {
+                if self.stop_pending(db, mem, name, from)? {
+                    self.notice(db, from, &format!("準備中の {name} を止めました"), None)?;
+                    return Ok(());
+                }
                 let s = db
                     .session(name)?
                     .filter(|s| s.ended_at.is_none() && s.role == "worker")
@@ -1476,7 +1829,9 @@ impl Core {
                         skip,
                         model.as_deref(),
                         extra_dirs,
+                        Some(&a.from),
                     )
+                    .map(|_| ())
                 }
             }
             Request::AddWorkType {
@@ -1575,8 +1930,19 @@ impl Core {
     }
 
     pub fn stop_session(&self, name: &str) -> Result<()> {
-        let g = self.inner.lock().unwrap();
-        let db = &g.0;
+        let mut g = self.inner.lock().unwrap();
+        let (db, mem) = &mut *g;
+        if self.stop_pending(db, mem, name, "あなた")? {
+            if name != "manager" {
+                self.notice(
+                    db,
+                    "manager",
+                    &format!("あなたの主人が、準備中の {name} を止めました"),
+                    None,
+                )?;
+            }
+            return Ok(());
+        }
         let s = db
             .session(name)?
             .filter(|s| s.ended_at.is_none())
@@ -1616,6 +1982,33 @@ impl Core {
             db.log(&format!("完了したカードを {n} 枚アーカイブした"))?;
         }
         Ok(n)
+    }
+
+    /// カードを削除する（人の操作）。完了でなくても消せる。manager に知らせる。
+    pub fn delete_card(&self, id: i64) -> Result<()> {
+        let g = self.inner.lock().unwrap();
+        let db = &g.0;
+        let title = db
+            .card(id)?
+            .map(|c| c.title)
+            .or_else(|| {
+                db.archived_cards()
+                    .ok()?
+                    .into_iter()
+                    .find(|(c, _)| c.id == id)
+                    .map(|(c, _)| c.title)
+            })
+            .with_context(|| format!("カード #{id} はありません"))?;
+        db.delete_card(id, "あなた")?;
+        db.log(&format!("あなたがカード #{id}「{title}」を削除した"))?;
+        self.notice(
+            db,
+            "manager",
+            &format!("あなたの主人がカード #{id}「{title}」を削除しました。このカードの作業は、もう進めなくてかまいません"),
+            None,
+        )?;
+        self.write_board(db)?;
+        Ok(())
     }
 
     /// アーカイブから戻す（人の操作）。完了の列に戻る。
@@ -1898,15 +2291,28 @@ impl Core {
         }
         db.add_chat(MASTER, shown.trim())?;
         let live = db.session("manager")?.is_some_and(|s| s.ended_at.is_none());
-        if !live {
-            if let Err(e) = self.start_manager_session(db, mem) {
-                db.add_chat(APP_NAME, &format!("manager を起動できませんでした: {e:#}"))?;
-                return Err(e);
+        if !live && !mem.pending.contains_key("manager") {
+            match self.start_manager_session(db, mem) {
+                Ok(Begun::Started) => {}
+                Ok(Begun::Preparing) => {
+                    db.add_chat(APP_NAME, "manager のコンテナを準備しています")?;
+                }
+                Err(e) => {
+                    db.add_chat(APP_NAME, &format!("manager を起動できませんでした: {e:#}"))?;
+                    return Err(e);
+                }
             }
-            db.add_chat(APP_NAME, "manager を起動しました")?;
         }
-        let s = db.session("manager")?.context("manager がいない")?;
-        SessionBox::new(&s.box_dir).put_inbox(&Message::message(
+        // 準備中でも受け取り箱はあるので、置いておく（起動したら読む）
+        let mbox = match db.session("manager")?.filter(|s| s.ended_at.is_none()) {
+            Some(s) => SessionBox::new(&s.box_dir),
+            None => mem
+                .pending
+                .get("manager")
+                .map(|p| p.sbox.clone())
+                .context("manager がいない")?,
+        };
+        mbox.put_inbox(&Message::message(
             MASTER,
             "manager",
             to_manager.trim(),
@@ -1928,6 +2334,7 @@ impl Core {
                 let sbox = SessionBox::new(&s.box_dir);
                 let st = sbox.read_status().ok().flatten();
                 SessionView {
+                    preparing: None,
                     model: s.model.clone(),
                     unread: sbox.list_inbox().map(|v| v.len()).unwrap_or(0),
                     state: st.as_ref().map(|x| x.state),
@@ -1944,7 +2351,30 @@ impl Core {
                     card: s.card,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // 準備中のセッションも出す（「画面」から準備の端末につなげる）
+        let mut sessions = sessions;
+        for p in mem.pending.values() {
+            let l = &p.launch;
+            sessions.push(SessionView {
+                name: l.name.clone(),
+                role: l.role.clone(),
+                profile: l.profile.clone(),
+                workdir: l.workdir.clone(),
+                card: l.card,
+                state: None,
+                state_label: if p.waiting {
+                    "準備で入力待ち"
+                } else {
+                    "準備中"
+                }
+                .into(),
+                detail: Some(crate::prep::tail_text(p.prep.as_ref(), 1)).filter(|t| !t.is_empty()),
+                unread: p.sbox.list_inbox().map(|v| v.len()).unwrap_or(0),
+                model: l.model.clone(),
+                preparing: Some(if p.waiting { "waiting" } else { "running" }.into()),
+            });
+        }
         Ok(Overview {
             columns: Column::ALL
                 .iter()

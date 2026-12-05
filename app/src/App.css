@@ -100,6 +100,8 @@ code { font-size: 12px; word-break: break-all; }
 .btn.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
 .btn.ghost { border-color: transparent; background: transparent; }
 .btn.danger { color: var(--alert); }
+.btn.danger-solid { background: var(--alert); border-color: var(--alert); color: #fff; }
+.modal-actions .spacer { flex: 1; }
 .btn.small { padding: 2px 8px; font-size: 12px; }
 
 .banner { padding: 8px 16px; background: var(--surface-2); border-bottom: 1px solid var(--border); }
@@ -218,6 +220,7 @@ code { font-size: 12px; word-break: break-all; }
 .side h2 { font-size: 13px; margin: 12px 0 8px; color: var(--muted); }
 .sessions { list-style: none; padding: 0; margin: 0 0 16px; display: flex; flex-direction: column; gap: 8px; }
 .session { border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+.session.needs-you { border-color: var(--alert); background: var(--alert-bg); }
 .session-line { display: flex; align-items: center; gap: 6px; }
 .session-detail { font-size: 12px; color: var(--alert); margin-top: 4px; }
 .session-sub { margin-top: 2px; word-break: break-all; }
