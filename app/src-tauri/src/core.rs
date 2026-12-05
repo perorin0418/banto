@@ -2304,6 +2304,17 @@ impl Core {
                 dirs_ok.push(d.to_string());
             }
         }
+        // 発言の中に書かれたフォルダーも、主人が見せてよいとしたものとして扱う（指示はチャットでするので、書き方は問わない）
+        let mut refused = Vec::new();
+        for d in dirs_in_text(text) {
+            if dirs_ok.iter().any(|x| same_path(x, &d)) {
+                continue;
+            }
+            match self.paths.check_shareable(&d) {
+                Ok(()) => dirs_ok.push(d),
+                Err(e) => refused.push(format!("{e:#}")),
+            }
+        }
         let list = dirs_ok
             .iter()
             .map(|d| format!("- {d}"))
@@ -2326,6 +2337,9 @@ impl Core {
             db.add_grant(d)?;
         }
         db.add_chat(MASTER, shown.trim())?;
+        for r in &refused {
+            db.add_chat(APP_NAME, r)?;
+        }
         let live = db.session("manager")?.is_some_and(|s| s.ended_at.is_none());
         if !live && !mem.pending.contains_key("manager") {
             match self.start_manager_session(db, mem) {
@@ -2434,6 +2448,99 @@ impl Core {
                 .and_then(|r| r.manager.model),
         })
     }
+}
+
+/// 文の中に書かれたフォルダーのパスのうち、実際にあるもの（ドライブのルートなど、広すぎるものは除く）。
+/// 引用符・かぎかっこ・バッククォートで囲んだもの（空白を含めてよい）と、囲まずに書いたもの（空白などで区切る）を拾う。
+/// 囲まずに書いたパスの後ろに言葉が続くとき（「D:\a\bにある」）は、あるフォルダーになるまで後ろから削る。
+/// ネットワーク上のパスは、追加では見せられないので拾わない。
+fn dirs_in_text(text: &str) -> Vec<String> {
+    const QUOTES: [(char, char); 5] = [
+        ('`', '`'),
+        ('"', '"'),
+        ('「', '」'),
+        ('『', '』'),
+        ('\'', '\''),
+    ];
+    const STOP: &[char] = &[
+        '"', '\'', '`', '「', '」', '『', '』', '（', '）', '(', ')', '<', '>', '|', '、', '。',
+        '，', ',', '*', '?',
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |p: &str| {
+        let p = p.trim();
+        if !is_unc(p) && !out.iter().any(|x| same_path(x, p)) {
+            out.push(p.to_string());
+        }
+    };
+    let chars: Vec<char> = text.chars().collect();
+    // 囲んだもの
+    for (open, close) in QUOTES {
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == open
+                && let Some(j) = chars[i + 1..].iter().position(|&c| c == close)
+            {
+                let inner: String = chars[i + 1..i + 1 + j].iter().collect();
+                if looks_path(inner.trim()) && dir_ok(inner.trim()) {
+                    push(&inner);
+                }
+                i += j + 2;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    // 囲まずに書いたもの
+    let mut i = 0;
+    while i < chars.len() {
+        let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+        let drive = chars[i].is_ascii_alphabetic()
+            && chars.get(i + 1) == Some(&':')
+            && matches!(chars.get(i + 2), Some('\\') | Some('/'))
+            && !prev.is_some_and(|c| c.is_ascii_alphanumeric());
+        let posix = !cfg!(windows)
+            && chars[i] == '/'
+            && prev.is_none_or(|c| c.is_whitespace() || STOP.contains(&c) || !c.is_ascii());
+        if !(drive || posix) {
+            i += 1;
+            continue;
+        }
+        let end = chars[i..]
+            .iter()
+            .position(|c| c.is_whitespace() || STOP.contains(c))
+            .map_or(chars.len(), |n| i + n);
+        let mut cand: String = chars[i..end].iter().collect();
+        for _ in 0..80 {
+            if !looks_path(&cand) {
+                break;
+            }
+            if dir_ok(&cand) {
+                push(&cand);
+                break;
+            }
+            cand.pop();
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// パスの形をしているか（ドライブ・ルートだけのものは除く）。
+fn looks_path(p: &str) -> bool {
+    let t = p.trim_end_matches(['\\', '/']);
+    let b = t.as_bytes();
+    let drive = b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    let posix = !cfg!(windows) && t.len() > 1 && t.starts_with('/') && !t.starts_with("//");
+    drive || posix
+}
+
+/// あるフォルダーか。
+fn dir_ok(p: &str) -> bool {
+    Path::new(p.trim()).is_dir()
 }
 
 /// ネットワーク上のパス（\\server\share\... か //server/share/...）か。

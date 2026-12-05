@@ -947,6 +947,62 @@ fn ensure_manager_on_app_start() {
 }
 
 #[test]
+fn folders_written_in_chat_are_shared() {
+    let t = setup("");
+    let b = t._dir.path().join("b b");
+    let c = t._dir.path().join("参考");
+    fs::create_dir_all(&b).unwrap();
+    fs::create_dir_all(&c).unwrap();
+    let (b, c) = (b.display().to_string(), c.display().to_string());
+    let data = t.core.paths.data.display().to_string();
+    // 囲んだもの（空白を含む）と、後ろに言葉が続くもの。無いパス・ルートは拾わない
+    let text = format!("レポートは`{b}`と{c}で作ってる。/no/such と / は関係ない");
+    t.core.chat_send(&text, &[]).unwrap();
+    let to_manager = t.inbox_bodies("manager");
+    let last = to_manager.last().unwrap();
+    assert!(last.contains("extra_dirs"), "{last}");
+    assert!(
+        last.contains(&format!("- {b}")) && last.contains(&format!("- {c}")),
+        "{last}"
+    );
+    assert!(!last.contains("- /no/such") && !last.contains("- /\n"));
+    // 見せたものとして記録されるので、manager が付けて頼むと承認なしで起動する
+    let mut m = t.start_req("worker-1", None);
+    if let Some(Request::StartWorker { extra_dirs, .. }) = &mut m.request {
+        *extra_dirs = vec![b.clone(), c.clone()];
+    }
+    t.send("manager", m);
+    t.core.tick();
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|x| x.starts_with("start ") && x.contains("worker-1"))
+    );
+    // データディレクトリに重なるものは見せず、チャットで知らせる（発言は届ける）
+    t.core.chat_send(&format!("{data} を見て"), &[]).unwrap();
+    let chat = t.core.overview().unwrap().chat;
+    assert!(
+        chat.iter()
+            .any(|x| x.from == APP_NAME && x.text.contains("データディレクトリ"))
+    );
+}
+
+#[test]
+fn dirs_in_text_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    fs::create_dir_all(&a).unwrap();
+    let a = a.display().to_string();
+    assert_eq!(super::dirs_in_text(&format!("{a}にある")), vec![a.clone()]);
+    assert_eq!(
+        super::dirs_in_text(&format!("「{a}」と`{a}`")),
+        vec![a.clone()]
+    );
+    assert!(super::dirs_in_text(r"\\server\share と D:\ と x/y").is_empty());
+}
+
+#[test]
 fn network_folder_is_not_shared_as_extra() {
     let t = setup("");
     let e = t
