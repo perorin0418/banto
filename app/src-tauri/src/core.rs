@@ -27,6 +27,9 @@ pub struct Paths {
     pub data: PathBuf,
     /// koya のユーザー定義プロファイルの置き場所。作業種別のプロファイルをここに作る（None なら作らない）
     pub koya_profiles: Option<PathBuf>,
+    /// コンテナの中の banto-mailbox の場所（/banto-bin/banto-mailbox-<中身のハッシュ>）。
+    /// 中身ごとに名前を変えるのは、動いているコンテナが、上書きされたファイルの古い中身を覚えていて壊れるのを防ぐため（4.6）。
+    pub mailbox_bin: String,
 }
 
 impl Paths {
@@ -520,7 +523,14 @@ impl Core {
             let _ = fs::remove_file(sbox.root().join(MEMORY_BASE));
             None
         };
-        write_session_files(&sbox, name, role, l.skip_permissions, prompt.as_deref())?;
+        write_session_files(
+            &sbox,
+            name,
+            role,
+            l.skip_permissions,
+            prompt.as_deref(),
+            &self.paths.mailbox_bin,
+        )?;
 
         let spec = ContainerSpec {
             profile: profile.into(),
@@ -580,7 +590,7 @@ impl Core {
             l.workdir.as_str(),
         );
         // 初回の確認（テーマ・フォルダーの信頼）で止まらないようにする。
-        let mut prepare = vec![MAILBOX_BIN.to_string(), "prepare".to_string()];
+        let mut prepare = vec![self.paths.mailbox_bin.clone(), "prepare".to_string()];
         let start_dir = space.as_ref().map(|_| container_path(workdir));
         if let Some(d) = &start_dir {
             prepare.push(d.clone());
@@ -2611,8 +2621,8 @@ fn with_secrets(name: &str, cmd: Vec<String>) -> Vec<String> {
     v
 }
 
-/// コンテナの中の banto-mailbox の場所。
-const MAILBOX_BIN: &str = "/banto-bin/banto-mailbox";
+/// コンテナの中の banto-mailbox の場所（名前を変えずに置いていた前の版のもの。テストと、置けなかったときに使う）。
+pub const MAILBOX_BIN: &str = "/banto-bin/banto-mailbox";
 
 /// 受け取り箱に、MCP の設定・hook の設定・指示文を書く。
 fn write_session_files(
@@ -2621,12 +2631,13 @@ fn write_session_files(
     role: &str,
     skip_permissions: bool,
     worker_prompt: Option<&str>,
+    mailbox_bin: &str,
 ) -> Result<()> {
     let b = format!("/banto/{name}");
     let env = json!({ "BANTO_NAME": name, "BANTO_ROLE": role, "BANTO_BOX": b });
     let mcp = json!({
         "mcpServers": {
-            "banto": { "type": "stdio", "command": "/banto-bin/banto-mailbox", "args": ["mcp"], "env": env }
+            "banto": { "type": "stdio", "command": mailbox_bin, "args": ["mcp"], "env": env }
         }
     });
     fs::write(
@@ -2634,7 +2645,8 @@ fn write_session_files(
         serde_json::to_string_pretty(&mcp)?,
     )?;
 
-    let hook = |_: &str| json!([{ "hooks": [{ "type": "command", "command": "/banto-bin/banto-mailbox hook" }] }]);
+    let hook_cmd = format!("{mailbox_bin} hook");
+    let hook = |_: &str| json!([{ "hooks": [{ "type": "command", "command": hook_cmd }] }]);
     let mut hooks = serde_json::Map::new();
     for ev in [
         "SessionStart",

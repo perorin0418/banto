@@ -314,7 +314,11 @@ fn data_dir(handle: &AppHandle) -> anyhow::Result<PathBuf> {
 
 /// コンテナに渡す banto-mailbox（Linux 用）を、データディレクトリの bin に置く。
 /// 置き場所は BANTO_MAILBOX_BIN（開発中）か、アプリに同梱したもの。
-fn install_mailbox_bin(handle: &AppHandle, paths: &Paths) -> anyhow::Result<()> {
+/// banto-mailbox を、データディレクトリの bin に置き、コンテナの中の場所（/banto-bin/<名前>）を返す。
+/// 中身ごとに別の名前（banto-mailbox-<ハッシュ>）で置き、上書きしない。動いているコンテナは /banto-bin を
+/// 9p などでマウントしていて、上書きすると古い中身と新しい中身が混ざって壊れる（2026-12-05、Windows で確認）。
+fn install_mailbox_bin(handle: &AppHandle, bin_dir: &std::path::Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
     // 探す順: 環境変数 BANTO_MAILBOX_BIN → 実行ファイルと同じフォルダー → 同梱のリソース
     let beside_exe = std::env::current_exe()
         .ok()
@@ -333,14 +337,39 @@ fn install_mailbox_bin(handle: &AppHandle, paths: &Paths) -> anyhow::Result<()> 
     if !src.exists() {
         anyhow::bail!("banto-mailbox が見つからない（{}）", src.display());
     }
-    let dest = paths.bin().join("banto-mailbox");
-    std::fs::copy(&src, &dest)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+    let bytes = std::fs::read(&src)?;
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let name = format!("banto-mailbox-{hash}");
+    let dest = bin_dir.join(&name);
+    if !dest.is_file() {
+        // 書きかけを見せないよう、別の名前で書いてから名前を変える
+        let tmp = bin_dir.join(format!(".{name}.tmp"));
+        std::fs::write(&tmp, &bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&tmp, &dest)?;
     }
-    Ok(())
+    // 古い版は、今の版と、新しい方から2つを残して消す（動いているコンテナが使っていて消せなければ、そのまま）
+    let mut old: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(bin_dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("banto-mailbox-") && n != name
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    old.sort_by_key(|o| std::cmp::Reverse(o.0));
+    for (_, p) in old.into_iter().skip(2) {
+        let _ = std::fs::remove_file(p);
+    }
+    Ok(format!("/banto-bin/{name}"))
 }
 
 /// banto 用の koya プロファイル（リポジトリの profiles/）。
@@ -428,13 +457,15 @@ pub fn run() {
                     }
                 });
             }
-            let paths = Paths {
+            let mut paths = Paths {
                 data: data_dir(&handle)?,
                 koya_profiles: koya_profiles_dir().ok(),
+                mailbox_bin: crate::core::MAILBOX_BIN.into(),
             };
             paths.prepare()?;
-            if let Err(e) = install_mailbox_bin(&handle, &paths) {
-                eprintln!("banto: {e:#}");
+            match install_mailbox_bin(&handle, &paths.bin()) {
+                Ok(p) => paths.mailbox_bin = p,
+                Err(e) => eprintln!("banto: {e:#}"),
             }
             if let Err(e) = install_profiles() {
                 eprintln!("banto: koya のプロファイルを置けない: {e:#}");

@@ -136,6 +136,7 @@ fn setup(extra_rules: &str) -> T {
     let paths = Paths {
         data: dir.path().join("data"),
         koya_profiles: Some(dir.path().join("koya-profiles")),
+        mailbox_bin: MAILBOX_BIN.into(),
     };
     paths.prepare().unwrap();
     fs::write(

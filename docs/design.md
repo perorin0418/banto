@@ -72,7 +72,7 @@ banto/main/
   rules.yaml                 規則ファイル
   board.sqlite               かんばん
   claude-token               Claude Code のトークン（人が置く。4.6）。どのコンテナにもファイルとしては渡さない
-  bin/banto-mailbox          受け取り箱 MCP（Linux 用）。全コンテナの /banto-bin に読み取りだけで渡す
+  bin/banto-mailbox-<ハッシュ> 受け取り箱 MCP（Linux 用）。全コンテナの /banto-bin に読み取りだけで渡す。中身ごとに名前を変え、上書きしない（4.6）
   mailbox/
     <コンテナの鍵>/           コンテナに -v で渡すのはこの1つだけ（コンテナ内では /banto）。鍵は manager なら manager、ワーカーなら <プロファイル>-<作業ディレクトリのハッシュ>
       <セッション名>/
@@ -184,6 +184,8 @@ banto/main/
 
 人が画面を開くときは `koya attach <プロファイル> <名前>` を疑似端末で動かす（これも `PWD` を渡す）。停止は `tmux kill-session`、片付けは `koya rm -f`。
 
+
+banto-mailbox は、アプリの起動時に `bin/banto-mailbox-<中身のハッシュ>` として置き、上書きしない。セッションの mcp.json・settings.json・prepare は、その名前で呼ぶ。動いているコンテナは `/banto-bin` を 9p（WSL の drvfs）などでマウントしていて、同じ名前のファイルを上書きすると、古い中身と新しい中身が混ざって壊れる（2026-12-05、Windows。アプリを更新したあと `free(): invalid pointer` で落ちた。コンテナを作り直すか、別の名前のファイルなら正しく動いた）。古い版は、今の版と新しい方から2つを残して消す。
 
 ### 4.6.1 追加のフォルダーを見せる
 
