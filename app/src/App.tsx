@@ -4,6 +4,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, describeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard } from "./api";
 import { TerminalPane } from "./TerminalPane";
+import { DiffView, RichText, splitDiff } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
 import "./App.css";
 
@@ -745,19 +746,31 @@ function ChatPanel(props: {
             番頭に、やってほしいことを話しかけてください。作業の種類（作業種別）を増やしたいときも、ここで頼めます。
           </li>
         )}
-        {props.chat.map((c) => (
-          <li
-            key={c.id}
-            className={`msg from-${c.from === "master" ? "me" : c.from === "banto" ? "app" : "them"}${c.from === "banto" && c.text.includes("\n") ? " long" : ""}`}
-          >
-            {c.from !== "banto" && (
-              <div className="msg-meta">
-                {who(c.from)} <time>{c.at.slice(11, 16)}</time>
-              </div>
-            )}
-            <div className="msg-body">{c.text}</div>
-          </li>
-        ))}
+        {props.chat.map((c) => {
+          const app = c.from === "banto";
+          const diff = app ? splitDiff(c.text) : null;
+          return (
+            <li
+              key={c.id}
+              className={`msg from-${c.from === "master" ? "me" : app ? "app" : "them"}${app && c.text.includes("\n") ? " long" : ""}`}
+            >
+              {!app && (
+                <div className="msg-meta">
+                  {who(c.from)} <time>{c.at.slice(11, 16)}</time>
+                </div>
+              )}
+              {diff ? (
+                <DiffView head={diff.head} lines={diff.lines} />
+              ) : c.from === "master" ? (
+                <div className="msg-body plain">{c.text}</div>
+              ) : (
+                <div className="msg-body rich">
+                  <RichText text={c.text} />
+                </div>
+              )}
+            </li>
+          );
+        })}
         {props.approvals.map((a) => (
           <li key={`a${a.id}`} className="msg from-app approval">
             <div className="msg-body">{describeRequest(a.request)}</div>
