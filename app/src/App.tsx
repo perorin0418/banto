@@ -65,6 +65,83 @@ function isSendKey(e: React.KeyboardEvent, key: SendKey): boolean {
 }
 
 /** 画面の色（自動・ライト・ダーク）。選んだものはこの端末に覚えておく。 */
+/** 右の欄（番頭・様子）の幅。かんばんとの境目をドラッグして変え、次に開いたときも使う。 */
+const SIDE_KEY = "banto.sideWidth";
+const SIDE_MIN = 340;
+/** かんばんに残す幅（3列が並ぶ最低限） */
+const BOARD_MIN = 3 * 180 + 40;
+function clampSide(w: number): number {
+  return Math.round(Math.max(SIDE_MIN, Math.min(w, window.innerWidth - BOARD_MIN)));
+}
+function defaultSide(): number {
+  return clampSide(window.innerWidth * 0.4);
+}
+function useSideWidth(): [number, (w: number) => void, () => void] {
+  const [w, setW] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem(SIDE_KEY));
+      if (v > 0) return clampSide(v);
+    } catch {
+      /* 保存できない環境では既定の幅 */
+    }
+    return defaultSide();
+  });
+  useEffect(() => {
+    const f = () => setW((x) => clampSide(x));
+    window.addEventListener("resize", f);
+    return () => window.removeEventListener("resize", f);
+  }, []);
+  const set = useCallback((v: number) => {
+    const c = clampSide(v);
+    setW(c);
+    try {
+      localStorage.setItem(SIDE_KEY, String(c));
+    } catch {
+      /* 保存できなくても、今の画面では効く */
+    }
+  }, []);
+  const reset = useCallback(() => {
+    setW(defaultSide());
+    try {
+      localStorage.removeItem(SIDE_KEY);
+    } catch {
+      /* 同上 */
+    }
+  }, []);
+  return [w, set, reset];
+}
+
+/** かんばんと右の欄の境目。ドラッグ・矢印キーで幅を変え、ダブルクリックで既定に戻す。 */
+function SideSplitter({ width, onChange, onReset }: { width: number; onChange: (w: number) => void; onReset: () => void }) {
+  const [drag, setDrag] = useState(false);
+  return (
+    <div
+      className={`splitter${drag ? " dragging" : ""}`}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="番頭の欄の幅"
+      aria-valuenow={width}
+      tabIndex={0}
+      title="ドラッグで幅を変える（ダブルクリックで元に戻す）"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        (e.target as HTMLElement).setPointerCapture(e.pointerId);
+        setDrag(true);
+      }}
+      onPointerMove={(e) => {
+        if (drag) onChange(window.innerWidth - e.clientX);
+      }}
+      onPointerUp={() => setDrag(false)}
+      onPointerCancel={() => setDrag(false)}
+      onDoubleClick={onReset}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowLeft") onChange(width + 40);
+        if (e.key === "ArrowRight") onChange(width - 40);
+      }}
+    />
+  );
+}
+
 function useTheme(): [Theme, (t: Theme) => void] {
   const [theme, setTheme] = useState<Theme>(() => {
     try {
@@ -174,6 +251,7 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [term, setTerm] = useState<string | null>(null);
   const [sideTab, setSideTab] = useState<"chat" | "status">("chat");
+  const [sideWidth, setSideWidth, resetSideWidth] = useSideWidth();
   const [detail, setDetail] = useState<Card | null>(null);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [busy, setBusy] = useState(false);
@@ -349,7 +427,8 @@ export default function App() {
         </section>
         <PreparingIndicator cards={ov.cards.filter((c) => c.column === "inbox" || c.column === "arranging")} onOpen={setDetail} />
 
-        <aside className="side">
+        <SideSplitter width={sideWidth} onChange={setSideWidth} onReset={resetSideWidth} />
+        <aside className="side" style={{ width: sideWidth }}>
           <div className="side-tabs" role="tablist">
             <button role="tab" aria-selected={sideTab === "chat"} className={sideTab === "chat" ? "on" : ""} onClick={() => setSideTab("chat")}>
               番頭
