@@ -651,6 +651,7 @@ fn save_setup_writes_work_types_and_token() {
         model: None,
         memory: None,
         browser_sites: vec![],
+        host_exec: false,
     };
     t.core
         .save_setup(SetupInput {
@@ -1956,6 +1957,7 @@ fn re_register_work_type_keeps_browser_sites() {
         model: None,
         memory: None,
         browser_sites: vec!["example.go.jp".into()],
+        host_exec: false,
     });
     t.core
         .save_setup(SetupInput {
@@ -2061,6 +2063,7 @@ fn settings_change_from_chat_needs_approval() {
             model: None,
             memory: Some(format!("{name} の覚え書き\n")),
             browser_sites: vec![],
+            host_exec: false,
         });
     }
     t.core
@@ -2344,4 +2347,96 @@ fn chat_per_card() {
     assert!(ov.card_ids.contains(&card));
     assert_eq!(t.core.card_get(card).unwrap().title, "資料作成");
     assert!(t.core.card_get(9999).is_err());
+}
+
+#[test]
+fn host_line_opens_naisen_for_worker() {
+    use crate::naisen::fake::FakeLines;
+    use banto_core::host::{LineAction, LineReply, LineRequest};
+    let mut t = setup("");
+    let rules = fs::read_to_string(t.core.paths.rules()).unwrap().replace(
+        "  - { profile: banto-dev,",
+        &format!(
+            "  - {{ name: Windows作業, profile: banto-win, workdirs: ['{}'], host_exec: true }}\n  - {{ profile: banto-dev,",
+            t.workdir
+        ),
+    );
+    fs::write(t.core.paths.rules(), rules).unwrap();
+    let fl = FakeLines::default();
+    // 21 番はほかで使われている
+    fl.busy.lock().unwrap().push(21);
+    t.core.set_lines(Arc::new(fl.clone()));
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("Windows でビルド", "").unwrap();
+    let mut m = t.start_req("worker-1", Some(card));
+    if let Some(Request::StartWorker { profile, .. }) = &mut m.request {
+        *profile = "banto-win".into();
+    }
+    t.send("manager", m);
+    t.core.tick();
+    let sbox = t.sbox("worker-1");
+    // 作業種別で許したワーカーにだけ、内線の道具を渡す
+    let mcp = fs::read_to_string(sbox.root().join("mcp.json")).unwrap();
+    assert!(mcp.contains("BANTO_HOST"), "{mcp}");
+    let ask = |id: &str, action: LineAction| -> LineReply {
+        sbox.put_line_request(&LineRequest { id: id.into(), action }).unwrap();
+        t.core.tick();
+        sbox.take_line_reply(id).unwrap().expect("返事が来ない")
+    };
+    let r = ask("01", LineAction::Open);
+    assert!(r.ok, "{}", r.text);
+    assert!(r.text.contains("naisen call 22"), "{}", r.text);
+    assert_eq!(*fl.started.lock().unwrap(), vec![(22, PathBuf::from(&t.workdir))]);
+    // もう開いていれば同じ番号（起動し直さない）
+    let r = ask("02", LineAction::Open);
+    assert!(r.text.contains("内線 22"));
+    assert_eq!(fl.started.lock().unwrap().len(), 1);
+    let ov = t.core.overview().unwrap();
+    let w = ov.sessions.iter().find(|s| s.name == "worker-1").unwrap();
+    assert_eq!(w.host_line, Some(22));
+    assert!(
+        t.core
+            .card_chat(card)
+            .unwrap()
+            .iter()
+            .any(|c| c.text.contains("内線 22（naisen）を開きました"))
+    );
+    // プロセス ID を覚えておき、次に起動したとき止める
+    let pids = fs::read_to_string(t.core.paths.lines_file()).unwrap();
+    assert!(pids.contains("1022"), "{pids}");
+    // 閉じる
+    let r = ask("03", LineAction::Close);
+    assert!(r.ok);
+    assert_eq!(*fl.stopped.lock().unwrap(), vec![22]);
+    // もう一度開いて、ワーカーを止めると閉じる
+    assert!(ask("04", LineAction::Open).ok);
+    t.core.stop_session("worker-1").unwrap();
+    t.core.tick();
+    assert_eq!(*fl.stopped.lock().unwrap(), vec![22, 22]);
+    // アプリの起動時に、前に起動したまま残っているものを止める
+    fs::write(t.core.paths.lines_file(), r#"{"worker-9": 4321}"#).unwrap();
+    t.core.close_stale_lines();
+    assert_eq!(*fl.killed.lock().unwrap(), vec![4321]);
+    assert!(!t.core.paths.lines_file().exists());
+}
+
+#[test]
+fn host_line_not_given_without_permission() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    let sbox = t.sbox("worker-1");
+    let mcp = fs::read_to_string(sbox.root().join("mcp.json")).unwrap();
+    assert!(!mcp.contains("BANTO_HOST"));
+    // 道具を使わずに依頼を置いても、断る
+    sbox.put_line_request(&banto_core::host::LineRequest {
+        id: "01".into(),
+        action: banto_core::host::LineAction::Open,
+    })
+    .unwrap();
+    t.core.tick();
+    let r = sbox.take_line_reply("01").unwrap().unwrap();
+    assert!(!r.ok);
+    assert!(r.text.contains("使えません"));
 }

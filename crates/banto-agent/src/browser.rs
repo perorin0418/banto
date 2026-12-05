@@ -176,6 +176,7 @@ mod tests {
                 role: Role::Worker,
                 sbox,
                 browser,
+                host: false,
             },
         )
     }

@@ -20,12 +20,23 @@ pub fn instructions(env: &Env) -> String {
              「受け取り箱を確認して」と言われたら read_inbox を呼んでください。\
              作業が終わったら send_message で manager に報告してください。{}",
             env.name,
-            if env.browser {
-                "ホストの Chrome は browser_ で始まる道具で操作できます（開けるのは作業種別に許されたサイトだけ）。\
-                 ログインや人の確認が要る画面になったら、自分で突破しようとせず browser_handoff で人に任せてください。"
-            } else {
-                ""
-            }
+            [
+                if env.browser {
+                    "ホストの Chrome は browser_ で始まる道具で操作できます（開けるのは作業種別に許されたサイトだけ）。\
+                     ログインや人の確認が要る画面になったら、自分で突破しようとせず browser_handoff で人に任せてください。"
+                } else {
+                    ""
+                },
+                if env.host {
+                    "ホスト（banto が動いている主人の PC）でしかできないことは、ホストの内線（naisen）で操作できます。\
+                     host_line_open で番号を受け取り、`naisen call <番号> < /dev/null > /tmp/naisen-call.log 2>&1 &` でかけてから、\
+                     `naisen run -n -- <コマンド>` でホストで実行します（Windows なら cmd）。使い終わったら `naisen hangup` で切り、host_line_close を呼んでください。\
+                     ホストのファイルを消す・上書きするなど、取り消しにくい操作は、先に manager に確かめてください。"
+                } else {
+                    ""
+                },
+            ]
+            .concat()
         ),
     }
 }
@@ -139,7 +150,7 @@ pub fn list(env: &Env) -> Vec<Value> {
             ),
             tool(
                 "request_settings_change",
-                "設定の変更を管理アプリに依頼する。主人の設定の画面でできること（作業種別の追加・変更・名前の変更・削除、ブラウザーで開いてよいサイト、覚え書き、共通の指示、manager のモデル、ワーカーの上限、見回りの間隔）は、すべてこれで頼める。主人がチャットで承認したときだけ反映する。今の値は read_board の allowed.workers と settings にある。指定しなかった項目は変わらない。トークンは扱えない（主人に設定の画面で入れてもらう）。結果は受け取り箱に届く。",
+                "設定の変更を管理アプリに依頼する。主人の設定の画面でできること（作業種別の追加・変更・名前の変更・削除、ブラウザーで開いてよいサイト、ホストの内線（naisen）、覚え書き、共通の指示、manager のモデル、ワーカーの上限、見回りの間隔）は、すべてこれで頼める。主人がチャットで承認したときだけ反映する。今の値は read_board の allowed.workers と settings にある。指定しなかった項目は変わらない。トークンは扱えない（主人に設定の画面で入れてもらう）。結果は受け取り箱に届く。",
                 json!({
                     "work_types": {
                         "type": "array",
@@ -154,6 +165,7 @@ pub fn list(env: &Env) -> Vec<Value> {
                                 "skip_permissions": { "type": "boolean", "description": "確認なしで動かすか" },
                                 "model": { "type": "string", "description": "既定のモデル（空文字で Claude Code の既定）" },
                                 "browser_sites": { "type": "array", "items": { "type": "string" }, "description": "ブラウザーで開いてよいサイトのホスト名（全部で置き換える。空の配列でブラウザーを使わせない）" },
+                                "host_exec": { "type": "boolean", "description": "ホスト（banto が動いている主人の PC）の内線（naisen）を使えるか。使えるワーカーは、ホストでどんなコマンドも実行できる" },
                                 "memory": { "type": "string", "description": "覚え書きの全文（置き換える）" }
                             },
                             "required": ["name"]
@@ -179,6 +191,9 @@ pub fn list(env: &Env) -> Vec<Value> {
     }
     if env.role == Role::Worker && env.browser {
         v.extend(crate::browser::list());
+    }
+    if env.role == Role::Worker && env.host {
+        v.extend(crate::host::list());
     }
     v
 }
@@ -219,6 +234,9 @@ fn manager_only(env: &Env, name: &str) -> Result<()> {
 pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
     if crate::browser::is_browser_tool(name) {
         return crate::browser::call(env, name, args);
+    }
+    if crate::host::is_host_tool(name) {
+        return crate::host::call(env, name);
     }
     match name {
         "send_message" => {
@@ -377,6 +395,7 @@ pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
                     skip_permissions: w.get("skip_permissions").and_then(Value::as_bool),
                     model: opt_s(w, "model"),
                     browser_sites: w.get("browser_sites").map(strings),
+                    host_exec: w.get("host_exec").and_then(Value::as_bool),
                     memory: opt_s(w, "memory"),
                 });
             }
@@ -433,6 +452,7 @@ mod tests {
                 role,
                 sbox,
                 browser: false,
+                host: false,
             },
         )
     }

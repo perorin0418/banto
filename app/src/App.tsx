@@ -742,6 +742,7 @@ function SessionRow({ s, onTerm, onStop }: { s: SessionView; onTerm: () => void;
         {s.profile}・{s.workdir}
         {s.model && ` ・ ${s.model}`}
         {s.card !== null && ` ・ #${s.card}`}
+        {s.host_line !== null && ` ・ ホストの内線 ${s.host_line}`}
       </div>
       <div className="session-actions">
         <button
@@ -1127,7 +1128,7 @@ function ChatPanel(props: {
   );
 }
 
-const NEW_TYPE: WorkType = { name: "", profile: "banto-dev", workdirs: [""], skip_permissions: true, model: null, memory: null, browser_sites: [] };
+const NEW_TYPE: WorkType = { name: "", profile: "banto-dev", workdirs: [""], skip_permissions: true, model: null, memory: null, browser_sites: [], host_exec: false };
 
 /** モデルの候補（入力欄の list に使う）。 */
 function ModelList() {
@@ -1300,6 +1301,15 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
                         ワーカーは、banto がホストで開く Chrome（この作業種別専用のプロファイル）を、ここに書いたサイトだけ操作できます。ログインなど人の操作が要る画面では、ワーカーが人に任せ、カードが「あなた待ち」になります。
                       </small>
                     </label>
+                    <label className="check">
+                      <input type="checkbox" checked={t.host_exec} onChange={(e) => update(sel, (x) => ({ ...x, host_exec: e.target.checked }))} />
+                      ホスト（この PC）の内線（naisen）を使えるようにする
+                    </label>
+                    {t.host_exec && (
+                      <small className="muted field-note">
+                        この種別のワーカーは、頼むと banto がこの PC で自動で取る内線（naisen --auto）を開き、作業ディレクトリを起点に、この PC であなたの権限のままどんなコマンドも確認なしに実行できます。内線はワーカーが止まると閉じます。開いているあいだは、この PC のほかのコンテナや WSL のプロセスからも、その内線にかけられます。この PC に naisen を入れておいてください（PATH か、環境変数 BANTO_NAISEN）。
+                      </small>
+                    )}
                     <label className="field">
                       <span>覚え書き（この種別のワーカーが、作業のたびに書き足して育てる。ここで直してもよい）</span>
                       <textarea

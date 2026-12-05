@@ -102,13 +102,14 @@ fn list_change(head: &str, label: &str, before: &[String], after: &[String]) -> 
 fn describe_work_type(before: Option<&WorkType>, after: &WorkType) -> Vec<String> {
     let Some(b) = before else {
         return vec![format!(
-            "作業種別「{}」を足す: プロファイル {}・作業ディレクトリ {}・確認なしで動かす {}・既定のモデル {}・ブラウザーで開いてよいサイト {}",
+            "作業種別「{}」を足す: プロファイル {}・作業ディレクトリ {}・確認なしで動かす {}・既定のモデル {}・ブラウザーで開いてよいサイト {}・ホストの内線（naisen） {}",
             after.name,
             after.profile,
             list(&after.workdirs),
             yes_no(after.skip_permissions),
             or_default(&after.model),
-            list(&after.browser_sites)
+            list(&after.browser_sites),
+            yes_no(after.host_exec)
         )];
     };
     let mut out = Vec::new();
@@ -150,6 +151,13 @@ fn describe_work_type(before: Option<&WorkType>, after: &WorkType) -> Vec<String
             "ブラウザーで開いてよいサイト",
             &b.browser_sites,
             &after.browser_sites,
+        ));
+    }
+    if b.host_exec != after.host_exec {
+        out.push(format!(
+            "{head}のホストの内線（naisen）: {} → {}",
+            yes_no(b.host_exec),
+            yes_no(after.host_exec)
         ));
     }
     let (bm, am) = (
@@ -207,6 +215,7 @@ impl Core {
                         model: None,
                         memory: Some(String::new()),
                         browser_sites: vec![],
+                        host_exec: false,
                     }
                 }
             };
@@ -229,6 +238,9 @@ impl Core {
             if let Some(v) = &patch.browser_sites {
                 w.browser_sites = norm_sites(v)
                     .with_context(|| format!("作業種別「{name}」の開いてよいサイト"))?;
+            }
+            if let Some(v) = patch.host_exec {
+                w.host_exec = v;
             }
             if let Some(v) = &patch.memory {
                 w.memory = Some(v.clone());
@@ -353,5 +365,31 @@ impl Core {
             self.paths.write_rules(&rules)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_line_setting_is_described() {
+        let b = WorkType {
+            name: "Windows作業".into(),
+            profile: "banto-win".into(),
+            workdirs: vec!["D:\\w".into()],
+            skip_permissions: true,
+            model: None,
+            memory: None,
+            browser_sites: vec![],
+            host_exec: false,
+        };
+        let mut a = b.clone();
+        a.host_exec = true;
+        assert_eq!(
+            describe_work_type(Some(&b), &a),
+            vec!["作業種別「Windows作業」のホストの内線（naisen）: いいえ → はい".to_string()]
+        );
+        assert!(describe_work_type(None, &a)[0].ends_with("ホストの内線（naisen） はい"));
     }
 }

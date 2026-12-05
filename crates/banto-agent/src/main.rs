@@ -10,9 +10,11 @@
 //! - `BANTO_ROLE` manager か worker
 //! - `BANTO_BOX`  自分の受け取り箱のパス
 //! - `BANTO_BROWSER` 1 なら、ブラウザーの道具を渡す（作業種別に開いてよいサイトがあるワーカーだけ）
+//! - `BANTO_HOST` 1 なら、ホストの内線（naisen）の道具を渡す（作業種別で許したワーカーだけ）
 
 mod browser;
 mod hook;
+mod host;
 mod mcp;
 mod prepare;
 mod tools;
@@ -35,6 +37,8 @@ pub struct Env {
     pub sbox: SessionBox,
     /// ブラウザーの道具を使えるか
     pub browser: bool,
+    /// ホストの内線（naisen）の道具を使えるか
+    pub host: bool,
 }
 
 impl Env {
@@ -47,11 +51,13 @@ impl Env {
         };
         let root = std::env::var("BANTO_BOX").context("環境変数 BANTO_BOX が無い")?;
         let browser = role == Role::Worker && std::env::var("BANTO_BROWSER").as_deref() == Ok("1");
+        let host = role == Role::Worker && std::env::var("BANTO_HOST").as_deref() == Ok("1");
         Ok(Env {
             name,
             role,
             sbox: SessionBox::new(root),
             browser,
+            host,
         })
     }
 }

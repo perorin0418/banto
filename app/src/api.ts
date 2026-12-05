@@ -33,6 +33,8 @@ export interface SessionView {
   model: string | null;
   /** コンテナを準備中なら running（進んでいる）か waiting（あなたの入力を待っているらしい） */
   preparing: "running" | "waiting" | null;
+  /** 開いているホストの内線（naisen）の番号 */
+  host_line: number | null;
 }
 
 export interface Approval {
@@ -102,6 +104,8 @@ export interface WorkType {
   memory: string | null;
   /** ホストのブラウザーで開いてよいサイト（空ならブラウザーを使わない） */
   browser_sites: string[];
+  /** ホスト（この PC）の内線（naisen）を使えるか */
+  host_exec: boolean;
 }
 
 export interface SetupView {

@@ -47,6 +47,7 @@ D: ドライブ（`/d`・`/mnt/d`）の上では、開発サーバーがファ�
 | `BANTO_DATA_DIR` | データディレクトリ（規則ファイル・かんばん・受け取り箱）。省略するとアプリのデータディレクトリ |
 | `BANTO_AGENT_BIN` | コンテナに渡す banto-agent の場所 |
 | `BANTO_CHROME` | ブラウザーの中継に使う Chrome（または Edge）の場所。無ければ決まった場所から探す（設計書 4.12） |
+| `BANTO_NAISEN` | ワーカーに開くホストの内線に使う naisen の場所。無ければ PATH の `naisen`（設計書 4.14） |
 | `BANTO_KOYA` / `BANTO_DOCKER` | koya と docker のコマンド |
 | `BANTO_KOYA_PROFILES` | koya のユーザー定義プロファイルの置き場所 |
 | `BANTO_CLAUDE_TOKEN` | Claude Code のトークン。`<データ>/claude-token` が無いときだけ使う |

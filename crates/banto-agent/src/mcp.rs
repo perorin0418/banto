@@ -75,6 +75,7 @@ mod tests {
             role,
             sbox,
             browser: false,
+            host: false,
         }
     }
 

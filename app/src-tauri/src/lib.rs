@@ -3,6 +3,7 @@
 mod browser;
 mod core;
 mod db;
+mod naisen;
 mod prep;
 mod pty;
 mod runtime;
@@ -554,6 +555,8 @@ pub fn run() {
             }
             let mut core = Core::new(paths, Box::new(Koya::from_env()))?;
             core.set_browser(Arc::new(browser::Chrome::new()));
+            core.set_lines(Arc::new(naisen::SystemLines));
+            core.close_stale_lines();
             let core = Arc::new(core);
             app.manage(App {
                 core: core.clone(),
@@ -630,6 +633,14 @@ pub fn run() {
             term_resize,
             term_close
         ])
-        .run(tauri::generate_context!())
-        .expect("banto を起動できなかった");
+        .build(tauri::generate_context!())
+        .expect("banto を起動できなかった")
+        .run(|app, ev| {
+            // 終えるときは、開いているホストの内線（naisen）を閉じる（自動で取る内線を残さない）
+            if let tauri::RunEvent::Exit = ev
+                && let Some(a) = app.try_state::<App>()
+            {
+                a.core.close_all_lines();
+            }
+        });
 }

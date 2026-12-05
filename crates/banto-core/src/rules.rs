@@ -76,6 +76,10 @@ pub struct WorkerRule {
     /// ホストのブラウザーで開いてよいサイト（ホスト名。サブドメインも含む）。空ならブラウザーの道具を渡さない。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub browser_sites: Vec<String>,
+    /// ホスト（banto が動いている PC）の内線（naisen）を使えるか。使えるワーカーは、頼むとホストで自動で取る内線が開き、
+    /// ホストでどんなコマンドも実行できる。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_exec: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,6 +197,9 @@ impl Rules {
                     for s in &w.browser_sites {
                         t.push_str(&format!("      - {}\n", quote(s)));
                     }
+                }
+                if w.host_exec {
+                    t.push_str("    host_exec: true\n");
                 }
             }
         }
@@ -372,6 +379,7 @@ workers:
             skip_permissions: false,
             model: Some("opus".into()),
             browser_sites: vec![],
+            host_exec: true,
         });
         r.manager.model = Some("claude-sonnet-5-5[1m]".into());
         let back = Rules::parse(&r.to_text()).unwrap();

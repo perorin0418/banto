@@ -176,6 +176,9 @@ pub struct WorkTypePatch {
     /// ブラウザーで開いてよいサイト（全部で置き換える。空なら使わせない）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_sites: Option<Vec<String>>,
+    /// ホストの内線（naisen）を使えるか
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_exec: Option<bool>,
     /// 覚え書き（全文で置き換える）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,

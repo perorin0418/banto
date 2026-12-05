@@ -18,6 +18,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::browser::{BrowserHost, NoBrowser};
+use crate::naisen::{LineHost, NoLines, RunningLine};
 use crate::db::{Approval, Card, ChatEntry, Db, LogEntry, SessionRow};
 use crate::prep::Prep;
 use crate::runtime::{ContainerSpec, Mount, Runtime, container_path, same_path};
@@ -157,6 +158,10 @@ impl Paths {
     pub fn token(&self) -> PathBuf {
         self.data.join("claude-token")
     }
+    /// 起動したホストの内線（naisen）のプロセス ID。管理アプリが落ちたあとに止めるため
+    pub fn lines_file(&self) -> PathBuf {
+        self.data.join("naisen-lines.json")
+    }
 
     /// セッションに渡す Claude Code のトークン。ファイルが優先で、無ければ環境変数 BANTO_CLAUDE_TOKEN。
     pub fn read_token(&self) -> Result<Option<String>> {
@@ -216,6 +221,8 @@ pub struct SessionView {
     pub model: Option<String>,
     /// コンテナを準備中なら running（進んでいる）か waiting（人の入力を待っているらしい）
     pub preparing: Option<String>,
+    /// 開いているホストの内線（naisen）の番号
+    pub host_line: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -274,6 +281,9 @@ pub struct WorkType {
     /// ホストのブラウザーで開いてよいサイト（空ならブラウザーの道具を渡さない）
     #[serde(default)]
     pub browser_sites: Vec<String>,
+    /// ホスト（banto が動いている PC）の内線（naisen）を使えるか
+    #[serde(default)]
+    pub host_exec: bool,
 }
 
 /// アーカイブしたカード。
@@ -354,6 +364,8 @@ struct Mem {
     pending: HashMap<String, Pending>,
     /// ブラウザーでの人の操作を待っているワーカー
     browser_waits: HashMap<String, BrowserWait>,
+    /// ワーカーごとに開いたホストの内線（番号と、起動した naisen）
+    lines: HashMap<String, (u16, Box<dyn RunningLine>)>,
     ticks: u64,
     rules_error: Option<String>,
 }
@@ -416,6 +428,7 @@ pub struct Core {
     paths: Paths,
     runtime: Box<dyn Runtime>,
     browser: Arc<dyn BrowserHost>,
+    lines: Arc<dyn LineHost>,
     inner: Mutex<(Db, Mem)>,
 }
 
@@ -440,6 +453,7 @@ impl Core {
             paths,
             runtime,
             browser: Arc::new(NoBrowser),
+            lines: Arc::new(NoLines),
             inner: Mutex::new((db, mem)),
         })
     }
@@ -449,6 +463,11 @@ impl Core {
         self.browser = b;
     }
 
+    /// ホストの内線（naisen）を起動できるようにする（アプリの起動時。テストでは偽物）。
+    pub fn set_lines(&mut self, l: Arc<dyn LineHost>) {
+        self.lines = l;
+    }
+
     #[cfg(test)]
     pub fn new_in_memory(paths: Paths, runtime: Box<dyn Runtime>) -> Result<Core> {
         paths.prepare()?;
@@ -456,6 +475,7 @@ impl Core {
             paths,
             runtime,
             browser: Arc::new(NoBrowser),
+            lines: Arc::new(NoLines),
             inner: Mutex::new((Db::open_in_memory()?, Mem::default())),
         })
     }
@@ -542,7 +562,7 @@ impl Core {
         sbox.create()?;
         let _ = fs::remove_file(sbox.status_path());
         // ワーカーには、共通の指示と、作業種別の覚え書きを渡す（覚え書きは作業のあとに取り込む）
-        let (work_type, browser) = if role == "worker" {
+        let (work_type, browser, host) = if role == "worker" {
             let rules = self.rules(mem);
             let w = rules
                 .workers
@@ -551,11 +571,13 @@ impl Core {
             (
                 w.and_then(|w| w.name.clone()),
                 w.is_some_and(|w| w.name.is_some() && !w.browser_sites.is_empty()),
+                w.is_some_and(|w| w.name.is_some() && w.host_exec),
             )
         } else {
-            (None, false)
+            (None, false, false)
         };
         banto_core::browser::clear_browser_dir(&sbox);
+        banto_core::host::clear_host_dir(&sbox);
         let prompt = if role == "worker" {
             let memory = work_type
                 .as_deref()
@@ -581,7 +603,7 @@ impl Core {
             l.skip_permissions,
             prompt.as_deref(),
             &self.paths.agent_bin,
-            browser,
+            Extras { browser, host },
         )?;
 
         let spec = ContainerSpec {
@@ -1541,7 +1563,15 @@ impl Core {
                     s.name
                 ))?;
             }
+            if let Err(e) = self.drain_lines(db, mem, &rules, s, rep) {
+                db.log(&format!(
+                    "{} のホストの内線の依頼を扱えなかった: {e:#}",
+                    s.name
+                ))?;
+            }
         }
+        // 終わったワーカーの内線は閉じる
+        self.close_lines_of_ended(db, mem, &sessions)?;
         let sessions = db.live_sessions()?;
         self.patrol(mem, &rules, &sessions)?;
         for s in &sessions {
@@ -2116,6 +2146,7 @@ impl Core {
             json!({
                 "workers": r.workers.iter().map(|w| json!({
                     "name": w.name, "profile": w.profile, "workdirs": w.workdirs, "skip_permissions": w.skip_permissions, "browser_sites": w.browser_sites,
+                    "host_exec": w.host_exec,
                     "dockerfile": self.paths.read_profile(&w.profile),
                     "model": w.model,
                     "memory": w.name.as_deref().map(|n| Paths::read_text(&self.paths.memory(n))),
@@ -2520,6 +2551,7 @@ impl Core {
                         .as_deref()
                         .map(|n| Paths::read_text(&self.paths.memory(n))),
                     browser_sites: w.browser_sites.clone(),
+                    host_exec: w.host_exec,
                 })
                 .collect(),
             common: Paths::read_text(&self.paths.common()),
@@ -2557,6 +2589,7 @@ impl Core {
             )?;
             w.browser_sites = norm_sites(&t.browser_sites)
                 .with_context(|| format!("作業種別「{name}」の開いてよいサイト"))?;
+            w.host_exec = t.host_exec;
             for d in &w.workdirs {
                 self.paths.check_workdir(d)?;
             }
@@ -2723,13 +2756,14 @@ impl Core {
             self.paths.check_workdir(d)?;
         }
         let mut rules = Rules::load(&self.paths.rules())?;
-        // 同じ名前を登録し直すときも、人だけが決める開いてよいサイトは引き継ぐ（manager の依頼では変えない）
+        // 同じ名前を登録し直すときも、開いてよいサイトとホストの内線の許しは引き継ぐ（作業種別の登録の依頼では変えない）
         if let Some(old) = rules
             .workers
             .iter()
             .find(|x| x.name.as_deref() == w.name.as_deref())
         {
             w.browser_sites = old.browser_sites.clone();
+            w.host_exec = old.host_exec;
         }
         rules
             .workers
@@ -2842,6 +2876,7 @@ impl Core {
                 let st = sbox.read_status().ok().flatten();
                 SessionView {
                     preparing: None,
+                    host_line: mem.lines.get(&s.name).map(|(n, _)| *n),
                     model: s.model.clone(),
                     unread: sbox.list_inbox().map(|v| v.len()).unwrap_or(0),
                     state: st.as_ref().map(|x| x.state),
@@ -2880,6 +2915,7 @@ impl Core {
                 unread: p.sbox.list_inbox().map(|v| v.len()).unwrap_or(0),
                 model: l.model.clone(),
                 preparing: Some(if p.waiting { "waiting" } else { "running" }.into()),
+                host_line: None,
             });
         }
         Ok(Overview {
@@ -3204,6 +3240,7 @@ fn work_type_rule(
         skip_permissions,
         model,
         browser_sites: Vec::new(),
+        host_exec: false,
     })
 }
 
@@ -3282,6 +3319,14 @@ fn with_secrets(name: &str, cmd: Vec<String>) -> Vec<String> {
 /// コンテナの中の banto-agent の場所（名前を変えずに置いていた前の版のもの。テストと、置けなかったときに使う）。
 pub const AGENT_BIN: &str = "/banto-bin/banto-agent";
 
+/// ワーカーに渡す、作業種別で許した道具。
+struct Extras {
+    /// ブラウザーの道具（4.12）
+    browser: bool,
+    /// ホストの内線（naisen）の道具（4.14）
+    host: bool,
+}
+
 /// 受け取り箱に、MCP の設定・hook の設定・指示文を書く。
 fn write_session_files(
     sbox: &SessionBox,
@@ -3290,13 +3335,17 @@ fn write_session_files(
     skip_permissions: bool,
     worker_prompt: Option<&str>,
     agent_bin: &str,
-    browser: bool,
+    Extras { browser, host }: Extras,
 ) -> Result<()> {
     let b = format!("/banto/{name}");
     let mut env = json!({ "BANTO_NAME": name, "BANTO_ROLE": role, "BANTO_BOX": b });
     if browser {
         // 作業種別に開いてよいサイトがあるワーカーにだけ、ブラウザーの道具を渡す
         env["BANTO_BROWSER"] = json!("1");
+    }
+    if host {
+        // 作業種別でホストの内線を許したワーカーにだけ、その道具を渡す
+        env["BANTO_HOST"] = json!("1");
     }
     let mcp = json!({
         "mcpServers": {
@@ -3382,6 +3431,7 @@ fn worker_prompt(name: &str, work_type: Option<&str>, common: &str, memory: &str
         .replace("{{memory_rule}}", &rule)
 }
 
+mod host;
 mod settings;
 #[cfg(test)]
 mod tests;
