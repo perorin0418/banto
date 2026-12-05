@@ -54,7 +54,7 @@ pub fn list(env: &Env) -> Vec<Value> {
             json!({
                 "to": { "type": "string", "description": "宛先のセッション名" },
                 "body": { "type": "string", "description": "本文" },
-                "card": { "type": "integer", "description": "関係するかんばんのカード番号" }
+                "card": { "type": "integer", "description": "関係するかんばんのカード番号。master あてに付けると、主人の画面でそのカードの会話に入る" }
             }),
             &["to", "body"],
         ),

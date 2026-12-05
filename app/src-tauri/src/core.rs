@@ -243,6 +243,8 @@ pub struct Overview {
     pub manager_model: Option<String>,
     /// ワーカーがブラウザーでの操作を人に任せて待っているもの
     pub browser_waits: Vec<BrowserWait>,
+    /// 消していないカードの番号（アーカイブしたものも含む）。チャットの「#番号」をリンクにする
+    pub card_ids: Vec<i64>,
 }
 
 /// ブラウザーでの人の操作を待っているワーカー。
@@ -821,11 +823,12 @@ impl Core {
                         title: format!("{name} の準備が、あなたの入力を待っています"),
                         body: last.clone(),
                     });
-                    db.add_chat(
+                    db.add_chat_on(
                         APP_NAME,
                         &format!(
                             "{name} のコンテナの準備が、入力を待っているようです。「様子」タブの {name} の「画面」から答えてください。\n\n{tail}"
                         ),
+                        card,
                     )?;
                     db.log(&format!("{name} の準備が入力を待っている: {last}"))?;
                     if let Some(c) = card {
@@ -889,9 +892,10 @@ impl Core {
     ) -> Result<()> {
         let name = &p.launch.name;
         db.log(&format!("{name} を起動できなかった: {reason}"))?;
-        db.add_chat(
+        db.add_chat_on(
             APP_NAME,
             &format!("{name} を起動できませんでした: {reason}"),
+            p.launch.card,
         )?;
         rep.alerts.push(Alert {
             title: format!("{name} を起動できませんでした"),
@@ -1177,12 +1181,13 @@ impl Core {
                 APP_NAME,
             )?;
         }
-        db.add_chat(
+        db.add_chat_on(
             APP_NAME,
             &format!(
                 "{} がブラウザーでの操作を頼んでいます: {reason}\nbanto が開いた Chrome（前に出しました）で操作し、済んだら「済んだ」を押してください。",
                 s.name
             ),
+            s.card,
         )?;
         rep.alerts.push(Alert {
             title: format!("{} がブラウザーでの操作を待っています", s.name),
@@ -1214,9 +1219,10 @@ impl Core {
             set_card(db, mem, c, Some(Column::Working), None, None, "あなた")?;
         }
         db.log(&format!("あなたが {name} のブラウザーでの操作を済ませた"))?;
-        db.add_chat(
+        db.add_chat_on(
             APP_NAME,
             &format!("{name} に、ブラウザーでの操作が済んだことを伝えました"),
+            w.card,
         )?;
         self.notice(
             db,
@@ -1675,7 +1681,12 @@ impl Core {
                 bail!("{} から主人へは、規則で許されていません", m.from);
             }
             let text = m.body.clone().unwrap_or_default();
-            db.add_chat(&m.from, &text)?;
+            // カード番号が付いていれば、そのカードの話として残す（無いカードの番号なら全体の話にする）
+            let card = match m.card {
+                Some(c) if db.card(c)?.is_some() => Some(c),
+                _ => None,
+            };
+            db.add_chat_on(&m.from, &text, card)?;
             rep.alerts.push(Alert {
                 title: format!("{} からの返事", m.from),
                 body: text.chars().take(120).collect(),
@@ -2464,6 +2475,21 @@ impl Core {
         self.inner.lock().unwrap().0.card_events(id)
     }
 
+    /// カードを開いた画面に出す、そのカードの会話。
+    pub fn card_chat(&self, id: i64) -> Result<Vec<ChatEntry>> {
+        self.inner.lock().unwrap().0.card_chat(id)
+    }
+
+    /// カード1枚（アーカイブしたものも）。チャットのリンクから開くのに使う。
+    pub fn card_get(&self, id: i64) -> Result<Card> {
+        self.inner
+            .lock()
+            .unwrap()
+            .0
+            .card(id)?
+            .with_context(|| format!("カード #{id} はありません"))
+    }
+
     /// 画面を開くためのコマンド。
     pub fn attach_command(&self, name: &str) -> Result<(String, Vec<String>, String)> {
         let g = self.inner.lock().unwrap();
@@ -2716,7 +2742,9 @@ impl Core {
 
     /// チャットで manager に話しかける（人の操作）。manager が動いていなければ起動する。
     /// `dirs` は、あなたが「フォルダーを見せる」で添えたフォルダー。ワーカーに読むだけで見せてよいものとして覚え、manager に伝える。
-    pub fn chat_send(&self, text: &str, dirs: &[String]) -> Result<()> {
+    /// `card` は、カードを開いた画面（またはチャットをそのカードに絞ったとき）から書いたときのカード番号。
+    /// そのカードの話として残し、manager にもカード番号を付けて届ける。
+    pub fn chat_send(&self, text: &str, dirs: &[String], card: Option<i64>) -> Result<()> {
         let text = text.trim();
         if text.is_empty() && dirs.is_empty() {
             bail!("何も書かれていません");
@@ -2757,12 +2785,17 @@ impl Core {
         };
         let mut g = self.inner.lock().unwrap();
         let (db, mem) = &mut *g;
+        if let Some(c) = card
+            && db.card(c)?.is_none()
+        {
+            bail!("カード #{c} はありません");
+        }
         for d in &dirs_ok {
             db.add_grant(d)?;
         }
-        db.add_chat(MASTER, shown.trim())?;
+        db.add_chat_on(MASTER, shown.trim(), card)?;
         for r in &refused {
-            db.add_chat(APP_NAME, r)?;
+            db.add_chat_on(APP_NAME, r, card)?;
         }
         let live = db.session("manager")?.is_some_and(|s| s.ended_at.is_none());
         if !live && !mem.pending.contains_key("manager") {
@@ -2786,12 +2819,12 @@ impl Core {
                 .map(|p| p.sbox.clone())
                 .context("manager がいない")?,
         };
-        mbox.put_inbox(&Message::message(
-            MASTER,
-            "manager",
-            to_manager.trim(),
-            None,
-        ))?;
+        // カードの話なら、本文の頭にも書く（manager が読み落とさないように。card 欄にも入れる）
+        let to_manager = match card {
+            Some(c) => format!("（カード #{c} についての発言）\n{}", to_manager.trim()),
+            None => to_manager.trim().to_string(),
+        };
+        mbox.put_inbox(&Message::message(MASTER, "manager", &to_manager, card))?;
         self.write_board(db)?;
         Ok(())
     }
@@ -2868,6 +2901,7 @@ impl Core {
             manager_configured: true,
             token_set: self.paths.read_token().ok().flatten().is_some(),
             chat: db.recent_chat(200)?,
+            card_ids: db.card_ids()?,
             browser_waits: {
                 let mut v: Vec<BrowserWait> = mem.browser_waits.values().cloned().collect();
                 v.sort_by(|a, b| a.at.cmp(&b.at));

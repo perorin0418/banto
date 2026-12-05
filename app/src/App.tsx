@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard, type BrowserWait } from "./api";
 import { TerminalPane } from "./TerminalPane";
-import { AppNotice, RichText } from "./ChatText";
+import { AppNotice, CardLink, CardLinkContext, PlainText, RichText, type CardLinks } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
 import "./App.css";
 
@@ -76,6 +76,48 @@ function clampSide(w: number): number {
 function defaultSide(): number {
   return clampSide(window.innerWidth * 0.4);
 }
+const SEEN_KEY = "banto.cardSeen";
+
+/**
+ * カードごとの会話の既読（この画面だけの覚え）。カードを開くか、チャットをそのカードに絞ったときに既読にする。
+ * 初めて使うときは、それまでの会話をすべて既読とみなす（前の版の会話で数が溢れないように）。
+ */
+function useCardSeen(chat: ChatEntry[] | undefined): [(card: number) => number, (card: number) => void] {
+  const lastId = chat?.length ? chat[chat.length - 1].id : 0;
+  const [seen, setSeen] = useState<{ base: number; cards: Record<string, number> } | null>(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(SEEN_KEY) ?? "null");
+      if (v && typeof v.base === "number" && v.cards && typeof v.cards === "object") return v;
+    } catch {
+      /* 読めなければ、初めてとして扱う */
+    }
+    return null;
+  });
+  const save = (v: { base: number; cards: Record<string, number> }) => {
+    setSeen(v);
+    try {
+      localStorage.setItem(SEEN_KEY, JSON.stringify(v));
+    } catch {
+      /* 保存できなくても、今の画面では効く */
+    }
+  };
+  useEffect(() => {
+    if (!seen && chat) save({ base: lastId, cards: {} });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seen, chat]);
+  const unread = (card: number) => {
+    if (!seen || !chat) return 0;
+    const from = seen.cards[card] ?? seen.base;
+    return chat.filter((c) => c.card === card && c.from !== "master" && c.id > from).length;
+  };
+  const markSeen = (card: number) => {
+    const cur = seen ?? { base: lastId, cards: {} };
+    if ((cur.cards[card] ?? cur.base) >= lastId) return;
+    save({ ...cur, cards: { ...cur.cards, [card]: lastId } });
+  };
+  return [unread, markSeen];
+}
+
 function useSideWidth(): [number, (w: number) => void, () => void] {
   const [w, setW] = useState<number>(() => {
     try {
@@ -320,6 +362,25 @@ export default function App() {
     () => new Map((ov?.browser_waits ?? []).filter((w) => w.card !== null).map((w) => [w.card!, w])),
     [ov],
   );
+  const [unread, markSeen] = useCardSeen(ov?.chat);
+  // 開いているカードの会話は、届いたそばから既読にする
+  useEffect(() => {
+    if (detail) markSeen(detail.id);
+  });
+  const cardIds = useMemo(() => new Set(ov?.card_ids ?? []), [ov]);
+  const openCard = useCallback(
+    (id: number) => {
+      const c = ov?.cards.find((x) => x.id === id);
+      if (c) setDetail(c);
+      else
+        api
+          .cardGet(id)
+          .then(setDetail)
+          .catch((e) => setError(String(e)));
+    },
+    [ov],
+  );
+  const cardLinks = useMemo<CardLinks>(() => ({ has: (id) => cardIds.has(id), open: openCard }), [cardIds, openCard]);
   const browserFront = (w: BrowserWait) => run(() => api.browserFront(w.worker));
   const browserDone = (w: BrowserWait) => run(() => api.browserDone(w.worker));
 
@@ -335,6 +396,7 @@ export default function App() {
     ov.sessions.filter((s) => s.preparing === "waiting" && s.card === null).length;
 
   return (
+    <CardLinkContext.Provider value={cardLinks}>
     <div className="app">
       <header className="top">
         <div className="brand">
@@ -427,6 +489,7 @@ export default function App() {
               live={live}
               approvals={approvalByCard}
               browserWaits={browserWaitByCard}
+              unread={unread}
               onDrop={(card) => run(() => api.moveCard(card, col.id))}
               onOpen={setDetail}
             />
@@ -448,6 +511,8 @@ export default function App() {
             <ChatPanel
               sendKey={sendKey}
               chat={ov.chat}
+              cards={ov.cards}
+              onSeen={markSeen}
               approvals={ov.approvals.filter((a) => a.card === null)}
               browserWaits={ov.browser_waits}
               onBrowserFront={browserFront}
@@ -456,7 +521,7 @@ export default function App() {
               managerModel={ov.manager_model}
               onModel={(x) => run(() => api.setManagerModel(x))}
               tokenSet={ov.token_set}
-              onSend={(t, d) => api.chatSend(t, d).finally(refresh)}
+              onSend={(t, d, c) => api.chatSend(t, d, c).finally(refresh)}
               onTerm={() => setTerm("manager")}
               onApprove={(a) => run(() => api.approve(a.id))}
               onReject={(a) =>
@@ -518,6 +583,10 @@ export default function App() {
           browserWait={browserWaitByCard.get(detail.id)}
           onBrowserFront={browserFront}
           onBrowserDone={browserDone}
+          sendKey={sendKey}
+          tokenSet={ov.token_set}
+          chatRev={ov.chat.length ? ov.chat[ov.chat.length - 1].id : 0}
+          onChatSent={refresh}
           worker={(() => {
             const c = ov.cards.find((x) => x.id === detail.id) ?? detail;
             return c.assignee ? live.get(c.assignee) : undefined;
@@ -555,6 +624,7 @@ export default function App() {
       {ask && <AskDialog ask={ask} onClose={() => setAsk(null)} onError={setError} after={refresh} />}
       {term && <TerminalPane name={term} onClose={() => setTerm(null)} />}
     </div>
+    </CardLinkContext.Provider>
   );
 }
 
@@ -594,6 +664,7 @@ function Column(props: {
   live: Map<string, SessionView>;
   approvals: Map<number, Approval>;
   browserWaits: Map<number, BrowserWait>;
+  unread: (card: number) => number;
   onDrop: (card: number) => void;
   onOpen: (c: Card) => void;
 }) {
@@ -641,6 +712,11 @@ function Column(props: {
                 {a && <span className="tag need">承認待ち</span>}
                 {props.browserWaits.has(c.id) && <span className="tag need">ブラウザー操作待ち</span>}
                 {worker?.preparing === "waiting" && <span className="tag need">入力待ち</span>}
+                {props.unread(c.id) > 0 && (
+                  <span className="tag unread" title="まだ見ていない、このカードの会話">
+                    新着 {props.unread(c.id)}
+                  </span>
+                )}
                 {worker && <span className={`dot state-${worker.state ?? "start"}`} title={`${worker.name}: ${worker.state_label}`} />}
               </div>
               <div className="card-title">{c.title}</div>
@@ -804,33 +880,51 @@ function FolderIcon() {
   );
 }
 
-/** 番頭（manager）とのチャット。あなたの言葉は manager の受け取り箱へ、manager の返事はここに出る。 */
-function ChatPanel(props: {
-  chat: ChatEntry[];
-  approvals: Approval[];
-  manager: SessionView | undefined;
+const who = (from: string) => (from === "master" ? "あなた" : from === "manager" ? "番頭" : from);
+
+/** チャットの1件。showCard なら、カードの話にそのカードを開くリンクを付ける。 */
+function ChatItem({ c, showCard }: { c: ChatEntry; showCard: boolean }) {
+  const links = useContext(CardLinkContext);
+  const app = c.from === "banto";
+  const tag = showCard && c.card !== null && links ? <CardLink id={c.card} links={links} className="msg-card" /> : null;
+  return (
+    <li className={`msg from-${c.from === "master" ? "me" : app ? "app" : "them"}${app && c.text.includes("\n") ? " long" : ""}`}>
+      {app ? (
+        tag && <div className="msg-meta">{tag}</div>
+      ) : (
+        <div className="msg-meta">
+          {tag}
+          {who(c.from)} <time>{c.at.slice(11, 16)}</time>
+        </div>
+      )}
+      {app ? (
+        <AppNotice text={c.text} />
+      ) : c.from === "master" ? (
+        <div className="msg-body plain">
+          <PlainText text={c.text} />
+        </div>
+      ) : (
+        <div className="msg-body rich">
+          <RichText text={c.text} />
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** チャットの入力欄（フォルダーを添えるボタン付き）。番頭の欄と、カードを開いた画面で使う。 */
+function ChatInput(props: {
   sendKey: SendKey;
-  managerModel: string | null;
-  onModel: (model: string | null) => void;
   tokenSet: boolean;
+  placeholder: string;
+  rows?: number;
   onSend: (text: string, dirs: string[]) => Promise<unknown>;
-  onTerm: () => void;
-  onApprove: (a: Approval) => void;
-  onReject: (a: Approval) => void;
-  browserWaits: BrowserWait[];
-  onBrowserFront: (w: BrowserWait) => void;
-  onBrowserDone: (w: BrowserWait) => void;
+  onSending?: (b: boolean) => void;
 }) {
   const [text, setText] = useState("");
   const [dirs, setDirs] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const list = useRef<HTMLOListElement>(null);
-  const last = props.chat.length ? props.chat[props.chat.length - 1].id : 0;
-  useEffect(() => {
-    const el = list.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [last, props.approvals.length, sending]);
   const addDirs = async () => {
     const r = await openDialog({ directory: true, multiple: true });
     const picked = Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
@@ -840,6 +934,7 @@ function ChatPanel(props: {
     const t = text.trim();
     if ((!t && dirs.length === 0) || sending) return;
     setSending(true);
+    props.onSending?.(true);
     setErr(null);
     try {
       await props.onSend(t, dirs);
@@ -849,10 +944,98 @@ function ChatPanel(props: {
       setErr(String(e));
     } finally {
       setSending(false);
+      props.onSending?.(false);
     }
   };
+  const k = SEND_KEYS.find((x) => x.id === props.sendKey)!;
+  return (
+    <>
+      {err && <p className="form-error">{err}</p>}
+      {dirs.length > 0 && (
+        <div className="chat-dirs" aria-label="見せるフォルダー">
+          {dirs.map((d) => (
+            <span className="dir-chip" key={d} title="ワーカーに読むだけで見せてよいフォルダー">
+              <FolderIcon /> {d}
+              <button className="btn ghost" aria-label={`${d} を外す`} onClick={() => setDirs(dirs.filter((x) => x !== d))}>
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="chat-input">
+        <button className="btn attach" title="ワーカーに読むだけで見せてよいフォルダーを添える" aria-label="フォルダーを見せる" onClick={addDirs}>
+          <FolderIcon />
+        </button>
+        <textarea
+          rows={props.rows ?? 3}
+          value={text}
+          placeholder={props.tokenSet ? `${props.placeholder}（${k.label} で送る、${k.newline} で改行）` : "先に「設定」でトークンを入れてください"}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (isSendKey(e, props.sendKey)) {
+              e.preventDefault();
+              send();
+            }
+          }}
+        />
+        <button className="btn primary" disabled={(!text.trim() && dirs.length === 0) || sending} onClick={send}>
+          送る
+        </button>
+      </div>
+    </>
+  );
+}
+
+type ChatFilter = "all" | "general" | number;
+
+/** 番頭（manager）とのチャット。あなたの言葉は manager の受け取り箱へ、manager の返事はここに出る。
+ * 上の札で、カードごと・全体の話に絞れる。カードに絞って書くと、そのカードの話として届く。 */
+function ChatPanel(props: {
+  chat: ChatEntry[];
+  cards: Card[];
+  onSeen: (card: number) => void;
+  approvals: Approval[];
+  manager: SessionView | undefined;
+  sendKey: SendKey;
+  managerModel: string | null;
+  onModel: (model: string | null) => void;
+  tokenSet: boolean;
+  onSend: (text: string, dirs: string[], card: number | null) => Promise<unknown>;
+  onTerm: () => void;
+  onApprove: (a: Approval) => void;
+  onReject: (a: Approval) => void;
+  browserWaits: BrowserWait[];
+  onBrowserFront: (w: BrowserWait) => void;
+  onBrowserDone: (w: BrowserWait) => void;
+}) {
+  const [sending, setSending] = useState(false);
+  const [filter, setFilter] = useState<ChatFilter>("all");
+  const list = useRef<HTMLOListElement>(null);
+  const last = props.chat.length ? props.chat[props.chat.length - 1].id : 0;
+  useEffect(() => {
+    const el = list.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [last, props.approvals.length, sending, filter]);
+  // カードに絞って見ているあいだは、そのカードの会話を既読にする
+  useEffect(() => {
+    if (typeof filter === "number") props.onSeen(filter);
+  });
+  // 札にするカード: 会話のあるカード（新しく話したものから）
+  const topics = useMemo(() => {
+    const order: number[] = [];
+    for (let i = props.chat.length - 1; i >= 0; i--) {
+      const c = props.chat[i].card;
+      if (c !== null && !order.includes(c)) order.push(c);
+    }
+    return order;
+  }, [props.chat]);
+  const title = (id: number) => props.cards.find((c) => c.id === id)?.title;
+  const pass = (card: number | null) => filter === "all" || (filter === "general" ? card === null : card === filter);
+  const shown = props.chat.filter((c) => pass(c.card));
+  const waits = props.browserWaits.filter((w) => pass(w.card));
+  const approvals = filter === "all" || filter === "general" ? props.approvals : [];
   const m = props.manager;
-  const who = (from: string) => (from === "master" ? "あなた" : from === "manager" ? "番頭" : from);
   return (
     <div className="chat">
       <div className="chat-head">
@@ -877,37 +1060,43 @@ function ChatPanel(props: {
           </button>
         )}
       </div>
+      {topics.length > 0 && (
+        <div className="chat-topics" role="tablist" aria-label="話題で絞る">
+          {(["all", "general"] as const).map((f) => (
+            <button key={f} role="tab" aria-selected={filter === f} className={`topic${filter === f ? " on" : ""}`} onClick={() => setFilter(f)}>
+              {f === "all" ? "すべて" : "全体の話"}
+            </button>
+          ))}
+          {topics.map((id) => (
+            <button
+              key={id}
+              role="tab"
+              aria-selected={filter === id}
+              className={`topic${filter === id ? " on" : ""}`}
+              title={title(id) ?? "アーカイブしたカード"}
+              onClick={() => setFilter(id)}
+            >
+              #{id}
+              {title(id) && <span className="topic-title">{title(id)}</span>}
+            </button>
+          ))}
+        </div>
+      )}
       <ol className="chat-list" ref={list}>
         {props.chat.length === 0 && (
           <li className="chat-empty muted">
             番頭に、やってほしいことを話しかけてください。作業の種類（作業種別）を増やしたいときも、ここで頼めます。
           </li>
         )}
-        {props.chat.map((c) => {
-          const app = c.from === "banto";
-          return (
-            <li
-              key={c.id}
-              className={`msg from-${c.from === "master" ? "me" : app ? "app" : "them"}${app && c.text.includes("\n") ? " long" : ""}`}
-            >
-              {!app && (
-                <div className="msg-meta">
-                  {who(c.from)} <time>{c.at.slice(11, 16)}</time>
-                </div>
-              )}
-              {app ? (
-                <AppNotice text={c.text} />
-              ) : c.from === "master" ? (
-                <div className="msg-body plain">{c.text}</div>
-              ) : (
-                <div className="msg-body rich">
-                  <RichText text={c.text} />
-                </div>
-              )}
-            </li>
-          );
-        })}
-        {props.approvals.map((a) => (
+        {typeof filter === "number" && (
+          <li className="chat-filter-note muted small">
+            カード #{filter} の会話だけを出しています。ここで書くと、カード #{filter} の話として番頭に届きます。
+          </li>
+        )}
+        {shown.map((c) => (
+          <ChatItem key={c.id} c={c} showCard={filter === "all"} />
+        ))}
+        {approvals.map((a) => (
           <li key={`a${a.id}`} className="msg from-app approval">
             <ApprovalText a={a} className="msg-body" />
             <div className="msg-actions">
@@ -916,7 +1105,7 @@ function ChatPanel(props: {
             </div>
           </li>
         ))}
-        {props.browserWaits.map((w) => (
+        {waits.map((w) => (
           <li key={`b${w.worker}`} className="msg from-app approval">
             <BrowserWaitText w={w} className="msg-body" />
             <div className="msg-actions">
@@ -927,46 +1116,13 @@ function ChatPanel(props: {
         ))}
         {sending && <li className="msg from-app muted">送っています…</li>}
       </ol>
-      {err && <p className="form-error">{err}</p>}
-      {dirs.length > 0 && (
-        <div className="chat-dirs" aria-label="見せるフォルダー">
-          {dirs.map((d) => (
-            <span className="dir-chip" key={d} title="ワーカーに読むだけで見せてよいフォルダー">
-              <FolderIcon /> {d}
-              <button className="btn ghost" aria-label={`${d} を外す`} onClick={() => setDirs(dirs.filter((x) => x !== d))}>
-                ×
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-      <div className="chat-input">
-        <button className="btn attach" title="ワーカーに読むだけで見せてよいフォルダーを添える" aria-label="フォルダーを見せる" onClick={addDirs}>
-          <FolderIcon />
-        </button>
-        <textarea
-          rows={3}
-          value={text}
-          placeholder={
-            props.tokenSet
-              ? (() => {
-                  const k = SEND_KEYS.find((x) => x.id === props.sendKey)!;
-                  return `番頭に話しかける（${k.label} で送る、${k.newline} で改行）`;
-                })()
-              : "先に「設定」でトークンを入れてください"
-          }
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (isSendKey(e, props.sendKey)) {
-              e.preventDefault();
-              send();
-            }
-          }}
-        />
-        <button className="btn primary" disabled={(!text.trim() && dirs.length === 0) || sending} onClick={send}>
-          送る
-        </button>
-      </div>
+      <ChatInput
+        sendKey={props.sendKey}
+        tokenSet={props.tokenSet}
+        placeholder={typeof filter === "number" ? `カード #${filter} について番頭に話しかける` : "番頭に話しかける"}
+        onSending={setSending}
+        onSend={(t, d) => props.onSend(t, d, typeof filter === "number" ? filter : null)}
+      />
     </div>
   );
 }
@@ -1315,7 +1471,16 @@ function CardDialog({
   onReject,
   onDone,
   onSendBack,
+  sendKey,
+  tokenSet,
+  chatRev,
+  onChatSent,
 }: {
+  sendKey: SendKey;
+  tokenSet: boolean;
+  /** チャットの最後の番号。変わったら、このカードの会話を読み直す */
+  chatRev: number;
+  onChatSent: () => void;
   card: Card;
   approval?: Approval;
   browserWait?: BrowserWait;
@@ -1396,6 +1561,7 @@ function CardDialog({
           </div>
         </section>
       )}
+      <CardConversation card={card.id} sendKey={sendKey} tokenSet={tokenSet} rev={chatRev} onSent={onChatSent} />
       <h4>履歴</h4>
       <ol className="history">
         {(hist ?? []).map(([at, actor, d], i) => (
@@ -1438,6 +1604,44 @@ function CardDialog({
         )}
       </div>
     </Modal>
+  );
+}
+
+/** カードを開いた画面の、そのカードの会話。ここで書くと、そのカードの話として番頭に届く。 */
+function CardConversation(props: { card: number; sendKey: SendKey; tokenSet: boolean; rev: number; onSent: () => void }) {
+  const [items, setItems] = useState<ChatEntry[] | null>(null);
+  const list = useRef<HTMLOListElement>(null);
+  useEffect(() => {
+    api.cardChat(props.card).then(setItems).catch(() => setItems([]));
+  }, [props.card, props.rev]);
+  useEffect(() => {
+    const el = list.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [items]);
+  return (
+    <section className="card-section card-chat">
+      <h4>このカードの会話</h4>
+      <ol className="chat-list" ref={list}>
+        {items && items.length === 0 && (
+          <li className="chat-empty muted">まだありません。このカードについて番頭に伝えたいことを書いてください。</li>
+        )}
+        {(items ?? []).map((c) => (
+          <ChatItem key={c.id} c={c} showCard={false} />
+        ))}
+      </ol>
+      <ChatInput
+        sendKey={props.sendKey}
+        tokenSet={props.tokenSet}
+        rows={2}
+        placeholder={`カード #${props.card} について番頭に伝える`}
+        onSend={(t, d) =>
+          api.chatSend(t, d, props.card).then(() => {
+            props.onSent();
+            return api.cardChat(props.card).then(setItems);
+          })
+        }
+      />
+    </section>
   );
 }
 

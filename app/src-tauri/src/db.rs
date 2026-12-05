@@ -31,6 +31,8 @@ pub struct ChatEntry {
     pub at: String,
     pub from: String,
     pub text: String,
+    /// どのカードの話か（カードごとに会話を分けて見せる）。全体の話なら None
+    pub card: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -126,7 +128,8 @@ CREATE TABLE IF NOT EXISTS chat (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
   sender TEXT NOT NULL,
-  text TEXT NOT NULL
+  text TEXT NOT NULL,
+  card INTEGER
 );
 CREATE TABLE IF NOT EXISTS log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -157,6 +160,7 @@ impl Db {
             ("sessions", "space", "TEXT"),
             ("sessions", "extra_dirs", "TEXT"),
             ("sessions", "work_type", "TEXT"),
+            ("chat", "card", "INTEGER"),
         ] {
             let has: bool = conn
                 .prepare(&format!(
@@ -198,6 +202,15 @@ impl Db {
                 row_card,
             )
             .optional()?)
+    }
+
+    /// 消していないカードの番号（アーカイブしたものも含む）。チャットの「#番号」をカードへのリンクにするのに使う。
+    pub fn card_ids(&self) -> Result<Vec<i64>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id FROM cards WHERE deleted_at IS NULL ORDER BY id")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// かんばんに出すカード（アーカイブしたものを除く）。
@@ -457,27 +470,46 @@ impl Db {
 
     /// チャットに1件足す。sender は master（人）・manager・banto（管理アプリの知らせ）。
     pub fn add_chat(&self, sender: &str, text: &str) -> Result<i64> {
+        self.add_chat_on(sender, text, None)
+    }
+
+    /// カードの話としてチャットに書く（カードを開いた画面の会話にも出る）。
+    pub fn add_chat_on(&self, sender: &str, text: &str, card: Option<i64>) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO chat (at, sender, text) VALUES (?1, ?2, ?3)",
-            params![now(), sender, text],
+            "INSERT INTO chat (at, sender, text, card) VALUES (?1, ?2, ?3, ?4)",
+            params![now(), sender, text, card],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// 新しいものから n 件を、古い順に返す。
-    pub fn recent_chat(&self, n: usize) -> Result<Vec<ChatEntry>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, at, sender, text FROM (SELECT * FROM chat ORDER BY id DESC LIMIT ?1) ORDER BY id",
-        )?;
-        let rows = st.query_map([n as i64], |r| {
+    fn chat_rows(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<ChatEntry>> {
+        let mut st = self.conn.prepare(sql)?;
+        let rows = st.query_map(p, |r| {
             Ok(ChatEntry {
                 id: r.get(0)?,
                 at: r.get(1)?,
                 from: r.get(2)?,
                 text: r.get(3)?,
+                card: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 新しいものから n 件を、古い順に返す。
+    pub fn recent_chat(&self, n: usize) -> Result<Vec<ChatEntry>> {
+        self.chat_rows(
+            "SELECT id, at, sender, text, card FROM (SELECT * FROM chat ORDER BY id DESC LIMIT ?1) ORDER BY id",
+            [n as i64],
+        )
+    }
+
+    /// そのカードの会話を、古い順に全部返す。
+    pub fn card_chat(&self, card: i64) -> Result<Vec<ChatEntry>> {
+        self.chat_rows(
+            "SELECT id, at, sender, text, card FROM chat WHERE card = ?1 ORDER BY id",
+            [card],
+        )
     }
 
     // ---- 記録 ----

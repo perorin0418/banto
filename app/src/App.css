@@ -316,3 +316,29 @@ code { font-size: 12px; word-break: break-all; }
 .term-title { font-weight: 700; }
 .term-hint { flex: 1; font-size: 12px; color: #8b949e; }
 .term-body { flex: 1; padding: 6px; min-height: 0; }
+
+/* カードごとの会話（設計書 4.4.1） */
+.card-link {
+  font: inherit; font-weight: 600; color: var(--accent); background: none; border: none; padding: 0; cursor: pointer;
+  text-decoration: underline; text-underline-offset: 2px;
+}
+.card-link:hover { filter: brightness(1.15); }
+.card-link.msg-card {
+  text-decoration: none; font-size: 11px; padding: 0 6px; margin-right: 6px; border-radius: 4px;
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+.chat-topics {
+  display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: thin;
+}
+.chat-topics .topic {
+  flex: none; display: inline-flex; align-items: baseline; gap: 4px; max-width: 14em;
+  font: inherit; font-size: 12px; padding: 2px 10px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+}
+.chat-topics .topic.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.chat-topics .topic-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.chat-filter-note { list-style: none; }
+.tag.unread { background: var(--accent); color: var(--accent-text); font-weight: 700; }
+.card-chat { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.card-chat h4 { padding: 8px 12px 0; }
+.card-chat .chat-list { max-height: 320px; flex: none; }

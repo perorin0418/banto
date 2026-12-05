@@ -70,10 +70,11 @@ async fn chat_send(
     handle: AppHandle,
     text: String,
     dirs: Option<Vec<String>>,
+    card: Option<i64>,
 ) -> CmdResult<()> {
     let core = app.core.clone();
     let dirs = dirs.unwrap_or_default();
-    let r = blocking(move || core.chat_send(&text, &dirs)).await;
+    let r = blocking(move || core.chat_send(&text, &dirs, card)).await;
     let _ = handle.emit("overview-changed", ());
     r
 }
@@ -171,6 +172,18 @@ async fn update_apply(app: State<'_, App>, handle: AppHandle) -> CmdResult<()> {
 async fn card_history(app: State<'_, App>, card: i64) -> CmdResult<Vec<(String, String, String)>> {
     let core = app.core.clone();
     blocking(move || core.card_history(card)).await
+}
+
+#[tauri::command]
+async fn card_chat(app: State<'_, App>, card: i64) -> CmdResult<Vec<db::ChatEntry>> {
+    let core = app.core.clone();
+    blocking(move || core.card_chat(card)).await
+}
+
+#[tauri::command]
+async fn card_get(app: State<'_, App>, card: i64) -> CmdResult<db::Card> {
+    let core = app.core.clone();
+    blocking(move || core.card_get(card)).await
 }
 
 #[tauri::command]
@@ -603,6 +616,8 @@ pub fn run() {
             browser_front,
             archived_cards,
             card_history,
+            card_chat,
+            card_get,
             start_manager,
             create_card,
             move_card,

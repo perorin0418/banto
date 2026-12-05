@@ -59,6 +59,8 @@ export interface Overview {
   manager_model: string | null;
   /** ワーカーがブラウザーでの操作を人に任せて待っているもの */
   browser_waits: BrowserWait[];
+  /** 消していないカードの番号（アーカイブしたものも）。チャットの「#番号」をリンクにする */
+  card_ids: number[];
 }
 
 /** ブラウザーでの人の操作を待っているワーカー。 */
@@ -75,6 +77,8 @@ export interface ChatEntry {
   at: string;
   from: string;
   text: string;
+  /** どのカードの話か。全体の話なら null */
+  card: number | null;
 }
 
 /** 自動アップデートの状態。 */
@@ -122,7 +126,8 @@ export const api = {
   setup: () => invoke<SetupView>("setup"),
   saveSetup: (input: SetupInput) => invoke<void>("save_setup", { input }),
   /** dirs: ワーカーに読むだけで見せてよいフォルダー（あなたが添えたもの） */
-  chatSend: (text: string, dirs: string[] = []) => invoke<void>("chat_send", { text, dirs }),
+  /** card を付けると、そのカードの話として残り、manager にもカード番号付きで届く */
+  chatSend: (text: string, dirs: string[] = [], card: number | null = null) => invoke<void>("chat_send", { text, dirs, card }),
   updateState: () => invoke<UpdateState>("update_state"),
   updateCheck: () => invoke<UpdateState>("update_check"),
   /** 準備した更新を入れ替えて、起動し直す */
@@ -137,6 +142,10 @@ export const api = {
   browserFront: (worker: string) => invoke<void>("browser_front", { worker }),
   archivedCards: () => invoke<ArchivedCard[]>("archived_cards"),
   cardHistory: (card: number) => invoke<[string, string, string][]>("card_history", { card }),
+  /** そのカードの会話（古い順・全部） */
+  cardChat: (card: number) => invoke<ChatEntry[]>("card_chat", { card }),
+  /** カード1枚（アーカイブしたものも） */
+  cardGet: (card: number) => invoke<Card>("card_get", { card }),
   startManager: () => invoke<void>("start_manager"),
   createCard: (title: string, detail: string) => invoke<number>("create_card", { title, detail }),
   moveCard: (card: number, column: ColumnId) => invoke<void>("move_card", { card, column }),

@@ -760,7 +760,7 @@ fn manager_workdir_defaults_to_data_dir() {
 fn chat_starts_manager_and_delivers_both_ways() {
     let t = setup("");
     // manager がいなければ起動してから届ける
-    t.core.chat_send("README を直して", &[]).unwrap();
+    t.core.chat_send("README を直して", &[], None).unwrap();
     assert!(
         t.fake
             .calls()
@@ -994,7 +994,7 @@ fn folders_written_in_chat_are_shared() {
     let data = t.core.paths.data.display().to_string();
     // 囲んだもの（空白を含む）と、後ろに言葉が続くもの。無いパス・ルートは拾わない
     let text = format!("レポートは`{b}`と{c}で作ってる。/no/such と / は関係ない");
-    t.core.chat_send(&text, &[]).unwrap();
+    t.core.chat_send(&text, &[], None).unwrap();
     let to_manager = t.inbox_bodies("manager");
     let last = to_manager.last().unwrap();
     assert!(last.contains("extra_dirs"), "{last}");
@@ -1017,7 +1017,7 @@ fn folders_written_in_chat_are_shared() {
             .any(|x| x.starts_with("start ") && x.contains("worker-1"))
     );
     // データディレクトリに重なるものは見せず、チャットで知らせる（発言は届ける）
-    t.core.chat_send(&format!("{data} を見て"), &[]).unwrap();
+    t.core.chat_send(&format!("{data} を見て"), &[], None).unwrap();
     let chat = t.core.overview().unwrap().chat;
     assert!(
         chat.iter()
@@ -1044,12 +1044,12 @@ fn network_folder_is_not_shared_as_extra() {
     let t = setup("");
     let e = t
         .core
-        .chat_send("見て", &[r"\\server\share\会議".into()])
+        .chat_send("見て", &[r"\\server\share\会議".into()], None)
         .unwrap_err();
     assert!(format!("{e:#}").contains("ネットワーク上のフォルダー"));
     assert!(
         t.core
-            .chat_send("見て", &["//server/share".into()])
+            .chat_send("見て", &["//server/share".into()], None)
             .is_err()
     );
     // manager が頼んでも、コンテナを作る前に断る
@@ -1303,11 +1303,11 @@ fn extra_dirs_shared_in_chat() {
     let (b, c) = (b.display().to_string(), c.display().to_string());
     // データディレクトリに重なるフォルダーは見せられない
     let data = t.core.paths.data.display().to_string();
-    assert!(t.core.chat_send("見て", &[data]).is_err());
-    assert!(t.core.chat_send("見て", &["/no/such".into()]).is_err());
+    assert!(t.core.chat_send("見て", &[data], None).is_err());
+    assert!(t.core.chat_send("見て", &["/no/such".into()], None).is_err());
     // チャットで B を見せる
     t.core
-        .chat_send("A を直して。B も参考に", std::slice::from_ref(&b))
+        .chat_send("A を直して。B も参考に", std::slice::from_ref(&b), None)
         .unwrap();
     let to_manager = t.inbox_bodies("manager");
     assert!(
@@ -1661,7 +1661,7 @@ fn manager_prepared_and_chat_waits() {
     fs::write(t.core.paths.token(), "tok\n").unwrap();
     *t.fake.need_prep.lock().unwrap() = true;
     // 話しかけると manager の準備を始め、言葉は受け取り箱に置いておく
-    t.core.chat_send("おはよう", &[]).unwrap();
+    t.core.chat_send("おはよう", &[], None).unwrap();
     assert!(t.inbox_bodies("manager").iter().any(|b| b == "おはよう"));
     assert!(
         t.core
@@ -2286,4 +2286,62 @@ fn snapshot_flag_versions() {
     assert!(!super::snapshot_flag_supported("2.1.256 (Claude Code)"));
     assert!(super::snapshot_flag_supported("3.0.0"));
     assert!(!super::snapshot_flag_supported("abc"));
+}
+
+#[test]
+fn chat_per_card() {
+    let t = setup("");
+    let card = t.core.create_card("資料作成", "").unwrap();
+    // カードを開いた画面から書くと、そのカードの話として残り、manager にもカード番号付きで届く
+    t.core.chat_send("表は横向きにして", &[], Some(card)).unwrap();
+    let inbox = t.sbox("manager").list_inbox().unwrap();
+    let m = inbox
+        .iter()
+        .map(|(_, m)| m)
+        .find(|m| m.from == MASTER)
+        .unwrap();
+    assert_eq!(m.card, Some(card));
+    assert!(
+        m.body
+            .as_deref()
+            .unwrap()
+            .starts_with(&format!("（カード #{card} についての発言）\n表は横向きにして"))
+    );
+    // 無いカードには書けない
+    assert!(t.core.chat_send("x", &[], Some(9999)).is_err());
+    // manager の返事も、カード番号が付いていればそのカードの話。無いカードの番号なら全体の話
+    t.send(
+        "manager",
+        Message::message("manager", MASTER, "worker-1 に伝えました", Some(card)),
+    );
+    t.send(
+        "manager",
+        Message::message("manager", MASTER, "番号違い", Some(9999)),
+    );
+    t.send(
+        "manager",
+        Message::message("manager", MASTER, "全体の話", None),
+    );
+    t.core.tick();
+    let on: Vec<(String, String)> = t
+        .core
+        .card_chat(card)
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.from, c.text))
+        .collect();
+    assert_eq!(
+        on,
+        vec![
+            (MASTER.to_string(), "表は横向きにして".to_string()),
+            ("manager".to_string(), "worker-1 に伝えました".to_string()),
+        ]
+    );
+    let ov = t.core.overview().unwrap();
+    let card_of = |text: &str| ov.chat.iter().find(|c| c.text == text).unwrap().card;
+    assert_eq!(card_of("番号違い"), None);
+    assert_eq!(card_of("全体の話"), None);
+    assert!(ov.card_ids.contains(&card));
+    assert_eq!(t.core.card_get(card).unwrap().title, "資料作成");
+    assert!(t.core.card_get(9999).is_err());
 }
