@@ -399,8 +399,16 @@ fn manager_cannot_close_card() {
     t.core.tick();
     let ov = t.core.overview().unwrap();
     assert_eq!(ov.cards[0].column, Column::Inbox);
+    // 人が完了にすると、そのままアーカイブに入る
     t.core.move_card(card, Column::Done).unwrap();
-    assert_eq!(t.core.overview().unwrap().cards[0].column, Column::Done);
+    assert!(t.core.overview().unwrap().cards.is_empty());
+    assert!(
+        t.core
+            .archived_cards()
+            .unwrap()
+            .iter()
+            .any(|x| x.card.id == card && x.card.column == Column::Done)
+    );
 }
 
 #[test]
@@ -1038,10 +1046,8 @@ fn archive_done_cards() {
     let a = t.core.create_card("a", "").unwrap();
     let b = t.core.create_card("b", "").unwrap();
     let c = t.core.create_card("c", "").unwrap();
+    // 完了にすると、そのままアーカイブに入る
     t.core.move_card(a, Column::Done).unwrap();
-    t.core.move_card(b, Column::Done).unwrap();
-    // 1枚だけ
-    assert_eq!(t.core.archive_cards(&[a]).unwrap(), 1);
     let ids: Vec<i64> = t
         .core
         .overview()
@@ -1051,8 +1057,9 @@ fn archive_done_cards() {
         .map(|x| x.id)
         .collect();
     assert_eq!(ids, vec![b, c]);
-    // 空なら完了の列をすべて（完了でない c は残る）
-    assert_eq!(t.core.archive_cards(&[]).unwrap(), 1);
+    // 完了でないカードはアーカイブしない。空なら完了のカードをすべて（前の版で完了のまま残ったもの）
+    assert_eq!(t.core.archive_cards(&[b]).unwrap(), 0);
+    assert_eq!(t.core.archive_cards(&[]).unwrap(), 0);
     let ids: Vec<i64> = t
         .core
         .overview()
@@ -1061,8 +1068,21 @@ fn archive_done_cards() {
         .iter()
         .map(|x| x.id)
         .collect();
-    assert_eq!(ids, vec![c]);
-    assert_eq!(t.core.archived_cards().unwrap().len(), 2);
+    assert_eq!(ids, vec![b, c]);
+    assert_eq!(t.core.archived_cards().unwrap().len(), 1);
+    // かんばんの列は、作業中・あなた待ち・確認だけ
+    let cols: Vec<Column> = t
+        .core
+        .overview()
+        .unwrap()
+        .columns
+        .iter()
+        .map(|x| x.id)
+        .collect();
+    assert_eq!(
+        cols,
+        vec![Column::Working, Column::WaitingYou, Column::Review]
+    );
     // manager はアーカイブしたカードを動かせない
     t.send(
         "manager",
@@ -1084,7 +1104,7 @@ fn archive_done_cards() {
             .iter()
             .any(|x| x.card.id == a && x.card.column == Column::Done)
     );
-    // 戻すと完了の列に出る
+    // 戻すと、完了の列は無いので「確認」に出る
     t.core.unarchive_card(a).unwrap();
     assert!(
         t.core
@@ -1092,7 +1112,7 @@ fn archive_done_cards() {
             .unwrap()
             .cards
             .iter()
-            .any(|x| x.id == a && x.column == Column::Done)
+            .any(|x| x.id == a && x.column == Column::Review)
     );
     assert!(t.core.unarchive_card(a).is_err());
 }

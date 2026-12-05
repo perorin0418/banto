@@ -155,9 +155,20 @@ code { font-size: 12px; word-break: break-all; }
 .check { display: flex; align-items: center; gap: 6px; font-size: 13px; margin-top: 6px; }
 .form-error { color: var(--alert); background: var(--alert-bg); padding: 8px; border-radius: 6px; font-size: 13px; white-space: pre-wrap; }
 
-.main { flex: 1; display: flex; min-height: 0; }
+.main { flex: 1; display: flex; min-height: 0; position: relative; }
 
-.board { flex: 1; display: grid; grid-template-columns: repeat(6, minmax(140px, 1fr)); gap: 10px; padding: 12px; overflow: auto; position: relative; }
+.board { flex: 1; display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 10px; padding: 12px; overflow: auto; position: relative; }
+.preparing { position: absolute; left: 16px; bottom: 16px; z-index: 5; max-width: min(360px, calc(100% - 32px)); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.18); font-size: 12px; overflow: hidden; animation: prep-in 0.18s ease-out; }
+@keyframes prep-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+.preparing-head { display: flex; align-items: center; gap: 8px; width: 100%; border: none; background: none; padding: 8px 12px; font: inherit; font-weight: 700; color: var(--text); cursor: pointer; text-align: left; }
+.preparing-toggle { margin-left: auto; color: var(--muted); }
+.preparing-list { list-style: none; margin: 0; padding: 0 6px 6px; display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow-y: auto; }
+.preparing-list button { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; width: 100%; border: none; background: none; padding: 5px 6px; border-radius: 6px; font: inherit; color: var(--text); cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+.preparing-list button:hover { background: var(--surface-2); }
+.preparing-state { color: var(--muted); font-size: 11px; }
+.spinner { width: 12px; height: 12px; flex: none; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner, .preparing { animation: none; } }
 /* カードが列をまたいで動いている間は、列の枠で切らずに手前に出す */
 .board.moving .col-body { overflow: visible; }
 .card.moving { position: relative; z-index: 5; }

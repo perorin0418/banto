@@ -328,7 +328,12 @@ export default function App() {
       )}
 
       <main className="main">
-        <section className="board" aria-label="かんばん" ref={boardRef}>
+        <section
+          className="board"
+          aria-label="かんばん"
+          ref={boardRef}
+          style={{ gridTemplateColumns: `repeat(${ov.columns.length}, minmax(180px, 1fr))` }}
+        >
           {ov.columns.map((col) => (
             <Column
               key={col.id}
@@ -339,10 +344,10 @@ export default function App() {
               approvals={approvalByCard}
               onDrop={(card) => run(() => api.moveCard(card, col.id))}
               onOpen={setDetail}
-              onArchive={(ids) => run(() => api.archiveCards(ids))}
             />
           ))}
         </section>
+        <PreparingIndicator cards={ov.cards.filter((c) => c.column === "inbox" || c.column === "arranging")} onOpen={setDetail} />
 
         <aside className="side">
           <div className="side-tabs" role="tablist">
@@ -437,10 +442,9 @@ export default function App() {
               onOk: (t) => api.reject(a.id, t),
             })
           }
-          onDone={(c) => run(() => api.moveCard(c.id, "done"))}
-          onArchive={(c) => {
+          onDone={(c) => {
             setDetail(null);
-            run(() => api.archiveCards([c.id]));
+            run(() => api.moveCard(c.id, "done"));
           }}
           onSendBack={(c) =>
             setAsk({
@@ -462,6 +466,35 @@ export default function App() {
   );
 }
 
+/** 受付・手配中のカード（まだワーカーが動いていないもの）を、かんばんの左下に小さく出す。列にはしない。 */
+function PreparingIndicator({ cards, onOpen }: { cards: Card[]; onOpen: (c: Card) => void }) {
+  const [open, setOpen] = useState(true);
+  if (cards.length === 0) return null;
+  return (
+    <div className="preparing" role="status" aria-live="polite">
+      <button className="preparing-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span className="spinner" aria-hidden />
+        準備中 {cards.length} 件
+        <span className="preparing-toggle" aria-hidden>{open ? "▾" : "▸"}</span>
+      </button>
+      {open && (
+        <ul className="preparing-list">
+          {cards.map((c) => (
+            <li key={c.id}>
+              <button onClick={() => onOpen(c)} title={c.note ?? undefined}>
+                <span>
+                  <span className="card-id">#{c.id}</span> {c.title}
+                </span>
+                <span className="preparing-state">{c.column === "inbox" ? "番頭が手配を考えています" : "ワーカーを用意しています"}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function Column(props: {
   id: ColumnId;
   label: string;
@@ -470,7 +503,6 @@ function Column(props: {
   approvals: Map<number, Approval>;
   onDrop: (card: number) => void;
   onOpen: (c: Card) => void;
-  onArchive: (ids: number[]) => void;
 }) {
   const [over, setOver] = useState(false);
   return (
@@ -490,11 +522,6 @@ function Column(props: {
       <div className="col-head">
         <span>{props.label}</span>
         <span className="col-head-right">
-          {props.id === "done" && props.cards.length > 0 && (
-            <button className="btn small ghost" title="完了のカードをすべてアーカイブして、かんばんから隠す" onClick={() => props.onArchive([])}>
-              全部アーカイブ
-            </button>
-          )}
           <span className="count">{props.cards.length}</span>
         </span>
       </div>
@@ -1107,7 +1134,7 @@ function ArchiveDialog(props: { rev: number; onClose: () => void; onOpen: (c: Ca
     <Modal title={`アーカイブ（${cards?.length ?? 0}）`} onClose={props.onClose} wide>
       <input className="archive-search" placeholder="題名・状況・担当で絞り込む" value={q} onChange={(e) => setQ(e.target.value)} />
       {!cards && !err && <p className="muted">読み込み中…</p>}
-      {cards && cards.length === 0 && <p className="muted">アーカイブしたカードはありません。完了の列から「アーカイブ」で移せます。</p>}
+      {cards && cards.length === 0 && <p className="muted">アーカイブしたカードはありません。「確認」のカードを「完了にする」と、ここに入ります。</p>}
       <ul className="archive-list">
         {shown.map((c) => (
           <li key={c.id}>
@@ -1156,7 +1183,6 @@ function CardDialog({
   onReject,
   onDone,
   onSendBack,
-  onArchive,
 }: {
   card: Card;
   approval?: Approval;
@@ -1168,7 +1194,6 @@ function CardDialog({
   onReject: (a: Approval) => void;
   onDone: (c: Card) => void;
   onSendBack: (c: Card) => void;
-  onArchive: (c: Card) => void;
 }) {
   const [hist, setHist] = useState<[string, string, string][] | null>(null);
   const [confirm, setConfirm] = useState(false);
@@ -1262,9 +1287,6 @@ function CardDialog({
         ) : (
           <>
             <button className="btn danger" onClick={() => setConfirm(true)}>削除</button>
-            {card.column === "done" && (
-              <button className="btn" onClick={() => onArchive(card)}>アーカイブ</button>
-            )}
             <span className="spacer" />
             <button className="btn" onClick={onClose}>閉じる</button>
           </>

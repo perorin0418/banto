@@ -286,6 +286,9 @@ pub struct SetupInput {
 const MAX_NUDGES: u32 = 3;
 /// セッションが生きているかを確かめる間隔（tick の回数）。
 const LIVENESS_EVERY: u64 = 15;
+
+/// かんばんに列として出すもの（人が見て動くもの）。
+const BOARD_COLUMNS: [Column; 3] = [Column::Working, Column::WaitingYou, Column::Review];
 /// 起動してから、最初の指示を処理し始めるのを待つ長さ（秒）。過ぎたら知らせる。
 const STARTUP_GRACE_SECS: i64 = 60;
 
@@ -1791,6 +1794,11 @@ impl Core {
         if !set_card(db, mem, id, Some(column), None, None, "あなた")? {
             bail!("カード #{id} はありません");
         }
+        // 完了にしたカードは、そのままアーカイブに入れる（かんばんに完了の列は出さない）
+        if column == Column::Done {
+            db.archive_cards(&[id], "あなた")?;
+            db.log(&format!("カード #{id} を完了にして、アーカイブした"))?;
+        }
         self.notice(
             db,
             "manager",
@@ -2049,10 +2057,16 @@ impl Core {
 
     /// アーカイブから戻す（人の操作）。完了の列に戻る。
     pub fn unarchive_card(&self, id: i64) -> Result<()> {
-        let g = self.inner.lock().unwrap();
-        if !g.0.unarchive_card(id, "あなた")? {
+        let mut g = self.inner.lock().unwrap();
+        let (db, mem) = &mut *g;
+        if !db.unarchive_card(id, "あなた")? {
             bail!("カード #{id} はアーカイブにありません");
         }
+        // 完了の列は出さないので、完了のカードは「確認」に戻す
+        if db.card(id)?.is_some_and(|c| c.column == Column::Done) {
+            set_card(db, mem, id, Some(Column::Review), None, None, "あなた")?;
+        }
+        self.write_board(db)?;
         Ok(())
     }
 
@@ -2426,7 +2440,8 @@ impl Core {
             });
         }
         Ok(Overview {
-            columns: Column::ALL
+            // かんばんに出す列。受付・手配中は準備中の知らせに、完了はアーカイブに回す（設計書 4.8）
+            columns: BOARD_COLUMNS
                 .iter()
                 .map(|c| ColumnView {
                     id: *c,

@@ -484,6 +484,10 @@ pub fn run() {
                 terms: Arc::new(Terminals::default()),
                 updater,
             });
+            // 完了の列は出さないので、前の版で完了にしたまま残っているカードはアーカイブに入れる
+            if let Err(e) = core.archive_cards(&[]) {
+                eprintln!("banto: 完了のカードをアーカイブできない: {e:#}");
+            }
             // manager を自動で起動する（コンテナの用意に時間がかかるので、画面を止めないよう別のスレッドで）
             {
                 let core = core.clone();
