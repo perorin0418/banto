@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { RefObject } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, describeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard } from "./api";
+import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard } from "./api";
 import { TerminalPane } from "./TerminalPane";
 import { DiffView, RichText, splitDiff } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
@@ -339,24 +339,7 @@ export default function App() {
               approvals={approvalByCard}
               onDrop={(card) => run(() => api.moveCard(card, col.id))}
               onOpen={setDetail}
-              onTerm={setTerm}
-              onApprove={(a) => run(() => api.approve(a.id))}
-              onReject={(a) =>
-                setAsk({
-                  title: "依頼を却下する",
-                  label: "却下の理由（manager に伝わります）",
-                  onOk: (t) => api.reject(a.id, t),
-                })
-              }
-              onDone={(c) => run(() => api.moveCard(c.id, "done"))}
               onArchive={(ids) => run(() => api.archiveCards(ids))}
-              onSendBack={(c) =>
-                setAsk({
-                  title: `#${c.id} を差し戻す`,
-                  label: "差し戻しの理由（manager に伝わります）",
-                  onOk: (t) => api.sendBack(c.id, t),
-                })
-              }
             />
           ))}
         </section>
@@ -436,7 +419,36 @@ export default function App() {
       )}
       {detail && (
         <CardDialog
-          card={detail}
+          card={ov.cards.find((c) => c.id === detail.id) ?? detail}
+          approval={approvalByCard.get(detail.id)}
+          worker={(() => {
+            const c = ov.cards.find((x) => x.id === detail.id) ?? detail;
+            return c.assignee ? live.get(c.assignee) : undefined;
+          })()}
+          onTerm={(name) => {
+            setDetail(null);
+            setTerm(name);
+          }}
+          onApprove={(a) => run(() => api.approve(a.id))}
+          onReject={(a) =>
+            setAsk({
+              title: "依頼を却下する",
+              label: "却下の理由（manager に伝わります）",
+              onOk: (t) => api.reject(a.id, t),
+            })
+          }
+          onDone={(c) => run(() => api.moveCard(c.id, "done"))}
+          onArchive={(c) => {
+            setDetail(null);
+            run(() => api.archiveCards([c.id]));
+          }}
+          onSendBack={(c) =>
+            setAsk({
+              title: `#${c.id} を差し戻す`,
+              label: "差し戻しの理由（manager に伝わります）",
+              onOk: (t) => api.sendBack(c.id, t),
+            })
+          }
           onClose={() => setDetail(null)}
           onDeleted={() => {
             setArchiveRev((n) => n + 1);
@@ -458,11 +470,6 @@ function Column(props: {
   approvals: Map<number, Approval>;
   onDrop: (card: number) => void;
   onOpen: (c: Card) => void;
-  onTerm: (name: string) => void;
-  onApprove: (a: Approval) => void;
-  onReject: (a: Approval) => void;
-  onDone: (c: Card) => void;
-  onSendBack: (c: Card) => void;
   onArchive: (ids: number[]) => void;
 }) {
   const [over, setOver] = useState(false);
@@ -502,44 +509,20 @@ function Column(props: {
               className="card"
               draggable
               onDragStart={(e) => e.dataTransfer.setData("text/plain", String(c.id))}
-              onDoubleClick={() => props.onOpen(c)}
+              onClick={() => props.onOpen(c)}
+              onKeyDown={(e) => e.key === "Enter" && props.onOpen(c)}
+              tabIndex={0}
+              role="button"
+              aria-label={`#${c.id} ${c.title}`}
             >
               <div className="card-top">
                 <span className="card-id">#{c.id}</span>
                 {c.source && <span className="tag">{c.source}</span>}
-                {worker && <span className={`dot state-${worker.state ?? "start"}`} title={worker.state_label} />}
+                {a && <span className="tag need">承認待ち</span>}
+                {worker?.preparing === "waiting" && <span className="tag need">入力待ち</span>}
+                {worker && <span className={`dot state-${worker.state ?? "start"}`} title={`${worker.name}: ${worker.state_label}`} />}
               </div>
-              <button className="card-title" onClick={() => props.onOpen(c)}>
-                {c.title}
-              </button>
-              {c.assignee && <div className="card-meta">担当: {c.assignee}</div>}
-              {c.note && <div className="card-note">{c.note}</div>}
-              {a && <div className="card-approval">{describeRequest(a.request)}</div>}
-              <div className="card-actions">
-                {a && (
-                  <>
-                    <button className="btn small primary" onClick={() => props.onApprove(a)}>承認</button>
-                    <button className="btn small" onClick={() => props.onReject(a)}>却下</button>
-                  </>
-                )}
-                {c.column === "review" && (
-                  <>
-                    <button className="btn small primary" onClick={() => props.onDone(c)}>完了にする</button>
-                    <button className="btn small" onClick={() => props.onSendBack(c)}>差し戻す</button>
-                  </>
-                )}
-                {c.column === "done" && (
-                  <button className="btn small ghost" onClick={() => props.onArchive([c.id])}>アーカイブ</button>
-                )}
-                {worker && (
-                  <button
-                    className={`btn small ${worker.preparing === "waiting" ? "primary" : "ghost"}`}
-                    onClick={() => props.onTerm(worker.name)}
-                  >
-                    {worker.preparing === "waiting" ? "画面で答える" : "画面"}
-                  </button>
-                )}
-              </div>
+              <div className="card-title">{c.title}</div>
             </article>
           );
         })}
@@ -661,6 +644,25 @@ function UpdateInfo() {
   );
 }
 
+/** 承認を求める依頼。要点と承認が要る理由を見せ、ワーカーへの指示は畳んでおく。 */
+function ApprovalText({ a, className, open }: { a: Approval; className: string; open?: boolean }) {
+  const { summary, detail } = summarizeRequest(a.request);
+  return (
+    <div className={`approval-text ${className}`}>
+      <div className="ap-summary">{summary}</div>
+      {a.reason && <div className="ap-reason">承認が要る理由: {a.reason}</div>}
+      {detail && (
+        <details className="ap-detail" open={open}>
+          <summary>指示を見る（{detail.length} 字）</summary>
+          <div className="ap-instruction">
+            <RichText text={detail} />
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 /** フォルダーの印（絵文字のフォントが無い環境でも同じに見えるよう、図で描く）。 */
 function FolderIcon() {
   return (
@@ -773,7 +775,7 @@ function ChatPanel(props: {
         })}
         {props.approvals.map((a) => (
           <li key={`a${a.id}`} className="msg from-app approval">
-            <div className="msg-body">{describeRequest(a.request)}</div>
+            <ApprovalText a={a} className="msg-body" />
             <div className="msg-actions">
               <button className="btn small primary" onClick={() => props.onApprove(a)}>承認</button>
               <button className="btn small" onClick={() => props.onReject(a)}>却下</button>
@@ -1117,7 +1119,6 @@ function ArchiveDialog(props: { rev: number; onClose: () => void; onOpen: (c: Ca
                 アーカイブ {c.archived_at.slice(0, 16)}
                 {c.assignee ? `・担当 ${c.assignee}` : ""}
               </div>
-              {c.note && <div className="card-note">{c.note}</div>}
             </div>
             <button
               className="btn small"
@@ -1144,7 +1145,31 @@ function ArchiveDialog(props: { rev: number; onClose: () => void; onOpen: (c: Ca
   );
 }
 
-function CardDialog({ card, onClose, onDeleted }: { card: Card; onClose: () => void; onDeleted: () => void }) {
+function CardDialog({
+  card,
+  approval,
+  worker,
+  onClose,
+  onDeleted,
+  onTerm,
+  onApprove,
+  onReject,
+  onDone,
+  onSendBack,
+  onArchive,
+}: {
+  card: Card;
+  approval?: Approval;
+  worker?: SessionView;
+  onClose: () => void;
+  onDeleted: () => void;
+  onTerm: (name: string) => void;
+  onApprove: (a: Approval) => void;
+  onReject: (a: Approval) => void;
+  onDone: (c: Card) => void;
+  onSendBack: (c: Card) => void;
+  onArchive: (c: Card) => void;
+}) {
   const [hist, setHist] = useState<[string, string, string][] | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -1152,8 +1177,55 @@ function CardDialog({ card, onClose, onDeleted }: { card: Card; onClose: () => v
     api.cardHistory(card.id).then(setHist).catch(() => setHist([]));
   }, [card.id]);
   return (
-    <Modal title={`#${card.id} ${card.title}`} onClose={onClose}>
-      {card.note && <p className="card-note">{card.note}</p>}
+    <Modal title={`#${card.id} ${card.title}`} onClose={onClose} wide>
+      <dl className="card-facts">
+        {card.source && (
+          <>
+            <dt>依頼元</dt>
+            <dd>{card.source}</dd>
+          </>
+        )}
+        {card.assignee && (
+          <>
+            <dt>担当</dt>
+            <dd>
+              {card.assignee}
+              {worker && <span className="muted">（{worker.state_label}）</span>}
+            </dd>
+          </>
+        )}
+      </dl>
+      {worker && (
+        <div className="card-dialog-row">
+          <button className={`btn small ${worker.preparing === "waiting" ? "primary" : ""}`} onClick={() => onTerm(worker.name)}>
+            {worker.preparing === "waiting" ? "画面で答える" : "画面を見る"}
+          </button>
+        </div>
+      )}
+      {approval && (
+        <section className="card-section approval-box">
+          <h4>承認を求めています</h4>
+          <ApprovalText a={approval} className="card-approval" open />
+          <div className="card-dialog-row">
+            <button className="btn small primary" onClick={() => onApprove(approval)}>承認</button>
+            <button className="btn small" onClick={() => onReject(approval)}>却下</button>
+          </div>
+        </section>
+      )}
+      {card.column === "review" && (
+        <div className="card-dialog-row">
+          <button className="btn small primary" onClick={() => onDone(card)}>完了にする</button>
+          <button className="btn small" onClick={() => onSendBack(card)}>差し戻す</button>
+        </div>
+      )}
+      {card.note && (
+        <section className="card-section">
+          <h4>メモ</h4>
+          <div className="card-note-full">
+            <RichText text={card.note} />
+          </div>
+        </section>
+      )}
       <h4>履歴</h4>
       <ol className="history">
         {(hist ?? []).map(([at, actor, d], i) => (
@@ -1190,6 +1262,9 @@ function CardDialog({ card, onClose, onDeleted }: { card: Card; onClose: () => v
         ) : (
           <>
             <button className="btn danger" onClick={() => setConfirm(true)}>削除</button>
+            {card.column === "done" && (
+              <button className="btn" onClick={() => onArchive(card)}>アーカイブ</button>
+            )}
             <span className="spacer" />
             <button className="btn" onClick={onClose}>閉じる</button>
           </>

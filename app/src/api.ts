@@ -148,6 +148,20 @@ export const onTermExit = (f: (id: number) => void): Promise<UnlistenFn> =>
   listen<number>("term-exit", (e) => f(e.payload));
 
 /** 依頼の中身を、人が読める一文にする。 */
+/** 承認を求める依頼の要点（1〜2行）と、長い中身（ワーカーへの指示）。カードとチャットで、要点だけを先に見せる。 */
+export function summarizeRequest(r: Approval["request"]): { summary: string; detail: string | null } {
+  if (r.type === "start_worker") {
+    const extra = Array.isArray(r.extra_dirs) ? (r.extra_dirs as string[]) : [];
+    return {
+      summary: `${r.name} を起動（${r.profile}${r.model ? `・${r.model}` : ""}）\n作業ディレクトリ: ${r.workdir}${
+        extra.length ? `\n追加で見せる: ${extra.join("、")}` : ""
+      }`,
+      detail: String(r.instruction ?? ""),
+    };
+  }
+  return { summary: describeRequest(r), detail: null };
+}
+
 export function describeRequest(r: Approval["request"]): string {
   switch (r.type) {
     case "start_worker":
