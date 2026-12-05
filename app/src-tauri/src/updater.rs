@@ -21,8 +21,9 @@ pub const REPO: &str = "perorin0418/banto";
 const ASSET: &str = "banto-windows-x64.zip";
 const SUMS: &str = "SHA256SUMS";
 /// zip の中のフォルダー名と、取り出すファイル。
+/// zip には、v0.4.1 までの自動アップデートのため、banto-agent と同じ中身を前の名前（banto-mailbox）でも入れている。
 const ZIP_DIR: &str = "banto-windows-x64";
-const FILES: [&str; 2] = ["banto.exe", "banto-mailbox"];
+const FILES: [&str; 2] = ["banto.exe", "banto-agent"];
 /// 準備したものを置くフォルダー（exe の隣）。
 const STAGE_DIR: &str = ".update";
 /// ダウンロードの大きさの上限。
@@ -220,9 +221,11 @@ impl Updater {
             let _ = std::fs::rename(&old, &exe);
             return Err(e).context("新しい exe を置けない");
         }
-        // banto-mailbox は動いていないので、そのまま置き換える
-        std::fs::copy(stage.join("banto-mailbox"), dir.join("banto-mailbox"))
-            .context("新しい banto-mailbox を置けない")?;
+        // banto-agent は動いていないので、そのまま置き換える
+        std::fs::copy(stage.join("banto-agent"), dir.join("banto-agent"))
+            .context("新しい banto-agent を置けない")?;
+        // 前の名前のもの（v0.4.1 まで）は、もう使わない
+        let _ = std::fs::remove_file(dir.join("banto-mailbox"));
         let _ = std::fs::remove_dir_all(&stage);
         Ok(exe)
     }

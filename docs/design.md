@@ -22,7 +22,7 @@ banto は、Claude Code の複数のセッションを、秘書や執事のよ�
 | manager | 判断・手配・報告を受け持つ Claude Code のセッション |
 | worker | 作業を受け持つ Claude Code のセッション。manager の依頼で増減する |
 | 受け取り箱 | セッションごとにホストに置くディレクトリ。`inbox`（届いたもの）・`outbox`（出すもの）・`status.json`（状態）を持つ |
-| 受け取り箱 MCP | 各コンテナに入れる MCP サーバー（Claude Code に道具を足す仕組み）。`banto-mailbox` という1つのバイナリで、hook の処理も兼ねる |
+| 受け取り箱 MCP | 各コンテナに入れる MCP サーバー（Claude Code に道具を足す仕組み）。`banto-agent`（コンテナの中で動く banto の代理）という1つのバイナリで、hook の処理と Claude Code の初回の設定も兼ねる。v0.4.1 までは `banto-mailbox` という名前だった（受け取り箱のほかの役目が増え、名前と合わなくなったので変えた） |
 | メッセージ | セッションからセッションへの連絡 |
 | 依頼 | manager から管理アプリへの頼みごと（起動・停止・片付け・カードの起票と更新） |
 | 配達係 | 管理アプリの一部。outbox を読み、規則に照らして配る・実行する |
@@ -53,7 +53,7 @@ banto/main/
   Cargo.toml                 ワークスペース
   crates/
     banto-core/              共通の型（メッセージ・規則・カード・状態）と受け取り箱の読み書き
-    banto-mailbox/           受け取り箱 MCP と hook の処理（Linux 用の単一バイナリ）
+    banto-agent/           受け取り箱 MCP と hook の処理（Linux 用の単一バイナリ）
   app/
     src-tauri/               Tauri の裏側（配達係・起動・状態の監視・かんばん・疑似端末）
     src/                     画面（React）
@@ -72,7 +72,7 @@ banto/main/
   rules.yaml                 規則ファイル
   board.sqlite               かんばん
   claude-token               Claude Code のトークン（人が置く。4.6）。どのコンテナにもファイルとしては渡さない
-  bin/banto-mailbox-<ハッシュ> 受け取り箱 MCP（Linux 用）。全コンテナの /banto-bin に読み取りだけで渡す。中身ごとに名前を変え、上書きしない（4.6）
+  bin/banto-agent-<ハッシュ> 受け取り箱 MCP（Linux 用）。全コンテナの /banto-bin に読み取りだけで渡す。中身ごとに名前を変え、上書きしない（4.6）
   mailbox/
     <コンテナの鍵>/           コンテナに -v で渡すのはこの1つだけ（コンテナ内では /banto）。鍵は manager なら manager、ワーカーなら <プロファイル>-<作業ディレクトリのハッシュ>
       <セッション名>/
@@ -110,7 +110,7 @@ banto/main/
 | `request` | `banto`（管理アプリ） | `body` の代わりに `request`（下の 4.5） |
 | `notice` | セッション | 管理アプリからの知らせ（見回り、ワーカーの状態の変化、依頼の結果） |
 
-### 4.4 受け取り箱 MCP（banto-mailbox）
+### 4.4 受け取り箱 MCP（banto-agent）
 
 起動時の環境変数 `BANTO_NAME`（自分の名前）・`BANTO_ROLE`（manager か worker）・`BANTO_BOX`（自分の受け取り箱のパス）を読む。
 
@@ -128,7 +128,7 @@ banto/main/
 
 道具を役割で絞るのは使い勝手のためで、守りは配達係の規則で行う。worker が依頼を書いても配らない。
 
-同じバイナリの `banto-mailbox hook` を hook から呼び、`status.json` を書く。イベントは、Claude Code が標準入力に渡す JSON の `hook_event_name` から読む。
+同じバイナリの `banto-agent hook` を hook から呼び、`status.json` を書く。イベントは、Claude Code が標準入力に渡す JSON の `hook_event_name` から読む。
 
 | hook | status |
 |---|---|
@@ -167,7 +167,7 @@ banto/main/
    `koya run <プロファイル> --no-session -v <受け取り箱>:/banto -v <データ>/bin:/banto-bin:ro [--ro] -- true`
    - 環境変数 `PWD` に作業ディレクトリを入れて呼ぶ。koya は `PWD` が無いと、リンクを解決したパスを作業ディレクトリにする（開発環境の `/mnt/d` → `/d` のリンクで、別の場所をマウントしてしまった。2026-12-04）。
    - コンテナは koya のラベル（`koya.profile`・`koya.workdir`）で探す。`/banto` がマウントされていないコンテナ（banto の外で作られたもの）なら止めて、作り直すよう伝える。
-3. 初回の確認を済ませておく。`docker exec <コンテナ> /banto-bin/banto-mailbox prepare` が、今のディレクトリ（作業ディレクトリ）について、永続ホームの `~/.claude.json` に次を書く。ほかの項目は残し、変える必要が無いときは書かない。
+3. 初回の確認を済ませておく。`docker exec <コンテナ> /banto-bin/banto-agent prepare` が、今のディレクトリ（作業ディレクトリ）について、永続ホームの `~/.claude.json` に次を書く。ほかの項目は残し、変える必要が無いときは書かない。
    - `hasCompletedOnboarding: true`：テーマの選択などの初回の案内を出さない。
    - `theme`：未設定のときだけ `dark`。
    - `projects[<作業ディレクトリ>].hasTrustDialogAccepted: true`：「このフォルダーを信頼するか」の確認を出さない。
@@ -185,7 +185,7 @@ banto/main/
 人が画面を開くときは `koya attach <プロファイル> <名前>` を疑似端末で動かす（これも `PWD` を渡す）。停止は `tmux kill-session`、片付けは `koya rm -f`。
 
 
-banto-mailbox は、アプリの起動時に `bin/banto-mailbox-<中身のハッシュ>` として置き、上書きしない。セッションの mcp.json・settings.json・prepare は、その名前で呼ぶ。動いているコンテナは `/banto-bin` を 9p（WSL の drvfs）などでマウントしていて、同じ名前のファイルを上書きすると、古い中身と新しい中身が混ざって壊れる（2026-12-05、Windows。アプリを更新したあと `free(): invalid pointer` で落ちた。コンテナを作り直すか、別の名前のファイルなら正しく動いた）。古い版は、今の版と新しい方から2つを残して消す。
+banto-agent は、アプリの起動時に `bin/banto-agent-<中身のハッシュ>` として置き、上書きしない。exe の隣に `banto-agent` が無ければ、前の名前の `banto-mailbox` を使う（v0.4.1 までの自動アップデートは、その名前でしか置かないため）。前の名前で置いた `bin/banto-mailbox-<ハッシュ>` は、どのセッションの mcp.json も指していなければ、起動時に消す。セッションの mcp.json・settings.json・prepare は、その名前で呼ぶ。動いているコンテナは `/banto-bin` を 9p（WSL の drvfs）などでマウントしていて、同じ名前のファイルを上書きすると、古い中身と新しい中身が混ざって壊れる（2026-12-05、Windows。アプリを更新したあと `free(): invalid pointer` で落ちた。コンテナを作り直すか、別の名前のファイルなら正しく動いた）。古い版は、今の版と新しい方から2つを残して消す。
 
 ### 4.6.1 追加のフォルダーを見せる
 
@@ -317,13 +317,34 @@ manager の作業ディレクトリにデータディレクトリそのものを
 
 1. 起動から20秒後と、その後6時間ごとに、`https://api.github.com/repos/<リポジトリ>/releases/latest` を見る（下書き・プレリリースは見ない）。
 2. 今の版より新しければ、リリースの `SHA256SUMS` と `banto-windows-x64.zip` を取り（https だけ）、ハッシュを照らす。合わなければ使わない。
-3. zip から `banto.exe` と `banto-mailbox` だけを取り出し、exe の隣の `.update/` に置き、最後に版を書く（これが準備できた印）。画面の上に「再起動して更新」を出す。
-4. 押すか、次にアプリを起動したとき、動いている exe を `banto.exe.old` に名前を変え（Windows でも、動いている exe の名前は変えられる）、新しい exe と banto-mailbox を置き、新しい exe を起動して自分は終わる。新しい exe は起動時に `banto.exe.old` を消す。
+3. zip から `banto.exe` と `banto-agent` だけを取り出し、exe の隣の `.update/` に置き、最後に版を書く（これが準備できた印）。画面の上に「再起動して更新」を出す。
+4. 押すか、次にアプリを起動したとき、動いている exe を `banto.exe.old` に名前を変え（Windows でも、動いている exe の名前は変えられる）、新しい exe と banto-agent を置き、新しい exe を起動して自分は終わる。新しい exe は起動時に `banto.exe.old` を消す。
 5. 番頭とワーカーはコンテナで動き続けるので、入れ替えで作業は止まらない（4.10）。
 
 入れ替えるのは、Windows で `banto.exe` という名前で動いているときだけ。ほかの環境では、新しい版があることだけを設定の「情報」に出す。
 
 確認: 2026-12-05、Windows。0.2.0 の exe に、0.2.1 のリリースの情報（ローカルのファイル）を見せた。準備して帯を出し、起動し直すと 0.2.1 の exe に入れ替わった（ハッシュで確認）。
+
+### 4.12 ブラウザーの中継
+
+ワーカーが、ホストの Chrome で Web のページを読んだり操作したりできるようにする。ログインや人の確認（二段階認証・ロボットでないことの確認）が要るページは、その画面だけ人が操作する。
+
+決めたこと:
+
+- **Chrome のポートは外に開けない**: ワーカーのコンテナから Chrome の CDP（Chrome DevTools Protocol）にはつながせない。CDP につながると、ブラウザーを丸ごと操作でき、ログイン中のほかのサイトや cookie も読めるため。代わりに、banto.exe が CDP で Chrome を操作し、ワーカーには決まった操作の道具だけを渡す。
+- **道具**（banto-agent の MCP。ワーカーだけ）: `browser_open`・`browser_snapshot`・`browser_click`・`browser_type`・`browser_press`・`browser_wait`・`browser_back`・`browser_screenshot`・`browser_handoff`。
+  - `browser_snapshot` は、ページの文字と、押せるもの・入力できるものに `[番号]` を付けた一覧を返す（番号は要素に `data-banto-ref` として付ける）。`browser_click`・`browser_type` はその番号で指す。
+  - パスワードの欄には入れない。ログインは `browser_handoff` で人に任せる。
+  - `browser_screenshot` は、受け取り箱の `browser/shot-<番号>.png` に置き、コンテナの中のパスを返す（ワーカーは Read で見る）。
+- **やり取り**: 道具は受け取り箱の `browser/req-<番号>.json` に依頼を置き、`res-<番号>.json` の返事を待つ（最大 120 秒）。配達係は依頼を `run-<番号>.json` に名前を変えて受け付け、操作は別のスレッドでする（配達係を止めない）。ポートは開けず、ファイルの受け渡しだけでつなぐ。
+- **開いてよいサイト**: 作業種別ごとに、人が設定で決める（規則ファイルの `browser_sites`。ホスト名で、サブドメインも含む）。空の作業種別のワーカーには道具を渡さない（mcp.json の環境変数 `BANTO_BROWSER`）。開くときと、読む・押す・入力するたびに今のページを確かめ、開いてよいサイトでなければ断る（ログインの画面など、ほかのサイトへ移ったときは、人に任せるよう返す）。サイトを増やせるのは人だけ。トップレベルだけ（`jp` など）の広すぎる書き方は断る。
+- **プロファイル**: 作業種別ごとに banto 専用のプロファイル（`<データ>/browser/<作業種別のハッシュ>`）で Chrome を起動し、画面に出す。いつものプロファイルは使わない（cookie を混ぜないため。Chrome 136 以降は、いつものプロファイルではリモートデバッグが効かないこともある）。ログインの状態はこのプロファイルに残り、作業種別ごとに分かれる。CDP のポートは Chrome が選ぶ空きポートで、127.0.0.1 でだけ待ち受ける（`DevToolsActivePort` から読む）。Chrome が無ければ Edge を使う。`BANTO_CHROME` で場所を指定できる。
+- **タブ**: ワーカーごとに1つ。ワーカーが終わったら閉じる（Chrome とログインの状態は残す）。人が Chrome やタブを閉じていたら、次の操作で開き直す。
+- **人に任せる**（`browser_handoff`）: 配達係が、カードを「あなた待ち」にし、チャット・通知・manager への知らせを出し、そのタブを前に出す。人は Chrome で操作し、カードを開いた画面かチャットの「済んだ」を押す。ワーカーには受け取り箱で知らせ、カードを「作業中」に戻す。待っている間のほかの操作は断る。
+- **記録**: 開く・押す・入力する・キー・戻る・スクリーンショット・人に任せる、を記録に残す（読む・待つは多いので残さない）。入力した文字は残さず、文字数だけを残す。
+- ボット対策をすり抜ける細工（自動操作を隠すなど）はしない。人の確認が出たら、人に任せる。
+
+確認: 2026-12-05、Windows・Chrome。小さな試験のページで、開く・読む（見出し・本文・入力欄・パスワードの欄・選択肢・リンクに番号が付いた）・入力して Enter（ページの中の処理が動いた）・選択肢を選ぶ・パスワードの欄に入れるのを断る・スクリーンショット・前に出す・タブを閉じたあと開き直す、を確かめた（`BANTO_TEST_CHROME=1 cargo test -p banto browser::tests::real_chrome`）。配達係の受け付け・人に任せる流れ・記録は、偽物のブラウザーでテストした。
 
 ## 5. 開発環境と本番の違い
 
@@ -346,7 +367,7 @@ manager の作業ディレクトリにデータディレクトリそのものを
 | 開発環境で koya を呼んだとき、渡したパスが同じ場所を指すか（アプリから） | `PWD` を渡さないと `/d/...` になる。渡せば `/mnt/d/...` を指した（4.6） |
 | 管理アプリの「manager を起動」で、koya のコンテナと tmux のセッションができ、Claude Code が起動するか | 起動した。`/banto`・`/banto-bin`（読み取りだけ）・作業ディレクトリ（読み取りだけ）がマウントされた（2026-12-04、開発環境） |
 | 管理アプリのターミナル画面に Claude Code の画面が出て、キー入力が届くか | 出た。下矢印で選択が動いた（同上） |
-| コンテナの中で banto-mailbox の MCP と hook が動くか | 動いた（initialize・read_inbox の応答、Stop で status.json に idle）（同上） |
+| コンテナの中で banto-agent の MCP と hook が動くか | 動いた（initialize・read_inbox の応答、Stop で status.json に idle）（同上） |
 | 新しいプロファイルの永続ホームで、初回の確認を出さずに起動できるか | 起動した。prepare の後、テーマ・信頼の確認は出ず、入力欄まで進んだ。確認なしでは、受け取り箱の settings.json の `skipDangerousModePermissionPrompt` で警告も出なかった（2026-12-05、開発環境、無効なトークンで確認） |
 | トークンがセッションに届くか | 届いた。無効なトークンで 401 になり、コンテナの中の claude の環境変数に入っていた（同上） |
 | 有効なトークンでの通しの流れ（頼みごと → manager → ワーカーの起動 → 報告 → 確認） | 動いた。頼みごと「README.md に1行追加」→ manager が worker-1 の起動を依頼 → worker-1 が追記して報告 → manager がカードを確認へ動かし worker-1 を止めた → 人が完了にした。約40秒（2026-12-05、開発環境） |
@@ -355,4 +376,4 @@ manager の作業ディレクトリにデータディレクトリそのものを
 | manager の列の変更が、管理アプリの変更より後に届く（起動を依頼してすぐ「手配中」にしたが、先に起動が済んで「作業中」になっていた） | 直した。管理アプリか人が列を動かした後に届いた、それより前に書かれた manager の列の変更は反映せず、manager に知らせる（状況の一言は反映する）。直した後は「作業中」のままになり、manager も知らせを読んで了解した（同上） |
 | hook の Notification が、確認なしのワーカーでどの場面で出るか | 未確認。上と一緒に試す |
 | Windows で `docker exec`・`koya attach`・ConPTY が同じように動くか | 未確認。本番の環境で試す |
-| Windows 向けの配布物に、Linux 用の banto-mailbox を同梱する方法 | 未実装。今は環境変数 `BANTO_MAILBOX_BIN` で場所を渡す |
+| Windows 向けの配布物に、Linux 用の banto-agent を同梱する方法 | 未実装。今は環境変数 `BANTO_AGENT_BIN` で場所を渡す |

@@ -18,8 +18,14 @@ pub fn instructions(env: &Env) -> String {
         Role::Worker => format!(
             "あなたは {} です。manager とは、この MCP の道具でだけやり取りします。\
              「受け取り箱を確認して」と言われたら read_inbox を呼んでください。\
-             作業が終わったら send_message で manager に報告してください。",
-            env.name
+             作業が終わったら send_message で manager に報告してください。{}",
+            env.name,
+            if env.browser {
+                "ホストの Chrome は browser_ で始まる道具で操作できます（開けるのは作業種別に許されたサイトだけ）。\
+                 ログインや人の確認が要る画面になったら、自分で突破しようとせず browser_handoff で人に任せてください。"
+            } else {
+                ""
+            }
         ),
     }
 }
@@ -139,6 +145,9 @@ pub fn list(env: &Env) -> Vec<Value> {
             ),
         ]);
     }
+    if env.role == Role::Worker && env.browser {
+        v.extend(crate::browser::list());
+    }
     v
 }
 
@@ -176,6 +185,9 @@ fn manager_only(env: &Env, name: &str) -> Result<()> {
 }
 
 pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
+    if crate::browser::is_browser_tool(name) {
+        return crate::browser::call(env, name, args);
+    }
     match name {
         "send_message" => {
             let m = Message::message(
@@ -340,6 +352,7 @@ mod tests {
                 name: "manager".into(),
                 role,
                 sbox,
+                browser: false,
             },
         )
     }

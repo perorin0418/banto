@@ -73,6 +73,9 @@ pub struct WorkerRule {
     /// この作業種別のワーカーの既定のモデル（Claude Code の --model。例: sonnet、opus）。無ければ Claude Code の既定。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// ホストのブラウザーで開いてよいサイト（ホスト名。サブドメインも含む）。空ならブラウザーの道具を渡さない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_sites: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +187,12 @@ impl Rules {
                 t.push_str(&format!("    skip_permissions: {}\n", w.skip_permissions));
                 if let Some(m) = &w.model {
                     t.push_str(&format!("    model: {}\n", quote(m)));
+                }
+                if !w.browser_sites.is_empty() {
+                    t.push_str("    browser_sites:\n");
+                    for s in &w.browser_sites {
+                        t.push_str(&format!("      - {}\n", quote(s)));
+                    }
                 }
             }
         }
@@ -362,6 +371,7 @@ workers:
             workdirs: vec![r"D:\docs".into()],
             skip_permissions: false,
             model: Some("opus".into()),
+            browser_sites: vec![],
         });
         r.manager.model = Some("claude-sonnet-5-5[1m]".into());
         let back = Rules::parse(&r.to_text()).unwrap();

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { RefObject } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard } from "./api";
+import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard, type BrowserWait } from "./api";
 import { TerminalPane } from "./TerminalPane";
 import { DiffView, RichText, splitDiff } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
@@ -316,6 +316,12 @@ export default function App() {
     () => new Map((ov?.approvals ?? []).filter((a) => a.card !== null).map((a) => [a.card!, a])),
     [ov],
   );
+  const browserWaitByCard = useMemo(
+    () => new Map((ov?.browser_waits ?? []).filter((w) => w.card !== null).map((w) => [w.card!, w])),
+    [ov],
+  );
+  const browserFront = (w: BrowserWait) => run(() => api.browserFront(w.worker));
+  const browserDone = (w: BrowserWait) => run(() => api.browserDone(w.worker));
 
   if (!ov) {
     return <div className="loading">{error ?? "読み込み中…"}</div>;
@@ -420,6 +426,7 @@ export default function App() {
               cards={ov.cards.filter((c) => c.column === col.id)}
               live={live}
               approvals={approvalByCard}
+              browserWaits={browserWaitByCard}
               onDrop={(card) => run(() => api.moveCard(card, col.id))}
               onOpen={setDetail}
             />
@@ -442,6 +449,9 @@ export default function App() {
               sendKey={sendKey}
               chat={ov.chat}
               approvals={ov.approvals.filter((a) => a.card === null)}
+              browserWaits={ov.browser_waits}
+              onBrowserFront={browserFront}
+              onBrowserDone={browserDone}
               manager={manager}
               managerModel={ov.manager_model}
               onModel={(x) => run(() => api.setManagerModel(x))}
@@ -505,6 +515,9 @@ export default function App() {
         <CardDialog
           card={ov.cards.find((c) => c.id === detail.id) ?? detail}
           approval={approvalByCard.get(detail.id)}
+          browserWait={browserWaitByCard.get(detail.id)}
+          onBrowserFront={browserFront}
+          onBrowserDone={browserDone}
           worker={(() => {
             const c = ov.cards.find((x) => x.id === detail.id) ?? detail;
             return c.assignee ? live.get(c.assignee) : undefined;
@@ -580,6 +593,7 @@ function Column(props: {
   cards: Card[];
   live: Map<string, SessionView>;
   approvals: Map<number, Approval>;
+  browserWaits: Map<number, BrowserWait>;
   onDrop: (card: number) => void;
   onOpen: (c: Card) => void;
 }) {
@@ -625,6 +639,7 @@ function Column(props: {
                 <span className="card-id">#{c.id}</span>
                 {c.source && <span className="tag">{c.source}</span>}
                 {a && <span className="tag need">承認待ち</span>}
+                {props.browserWaits.has(c.id) && <span className="tag need">ブラウザー操作待ち</span>}
                 {worker?.preparing === "waiting" && <span className="tag need">入力待ち</span>}
                 {worker && <span className={`dot state-${worker.state ?? "start"}`} title={`${worker.name}: ${worker.state_label}`} />}
               </div>
@@ -769,6 +784,17 @@ function ApprovalText({ a, className, open }: { a: Approval; className: string; 
   );
 }
 
+/** ワーカーがブラウザーで人に任せた操作。 */
+function BrowserWaitText({ w, className }: { w: BrowserWait; className: string }) {
+  return (
+    <div className={`approval-text ${className}`}>
+      <div className="ap-summary">{w.worker} がブラウザーでの操作を頼んでいます</div>
+      <div className="ap-reason">{w.reason}</div>
+      <div className="muted small">banto が開いた Chrome で操作し、済んだら「済んだ」を押してください。</div>
+    </div>
+  );
+}
+
 /** フォルダーの印（絵文字のフォントが無い環境でも同じに見えるよう、図で描く）。 */
 function FolderIcon() {
   return (
@@ -791,6 +817,9 @@ function ChatPanel(props: {
   onTerm: () => void;
   onApprove: (a: Approval) => void;
   onReject: (a: Approval) => void;
+  browserWaits: BrowserWait[];
+  onBrowserFront: (w: BrowserWait) => void;
+  onBrowserDone: (w: BrowserWait) => void;
 }) {
   const [text, setText] = useState("");
   const [dirs, setDirs] = useState<string[]>([]);
@@ -888,6 +917,15 @@ function ChatPanel(props: {
             </div>
           </li>
         ))}
+        {props.browserWaits.map((w) => (
+          <li key={`b${w.worker}`} className="msg from-app approval">
+            <BrowserWaitText w={w} className="msg-body" />
+            <div className="msg-actions">
+              <button className="btn small" onClick={() => props.onBrowserFront(w)}>Chrome を前に出す</button>
+              <button className="btn small primary" onClick={() => props.onBrowserDone(w)}>済んだ</button>
+            </div>
+          </li>
+        ))}
         {sending && <li className="msg from-app muted">送っています…</li>}
       </ol>
       {err && <p className="form-error">{err}</p>}
@@ -934,7 +972,7 @@ function ChatPanel(props: {
   );
 }
 
-const NEW_TYPE: WorkType = { name: "", profile: "banto-dev", workdirs: [""], skip_permissions: true, model: null, memory: null };
+const NEW_TYPE: WorkType = { name: "", profile: "banto-dev", workdirs: [""], skip_permissions: true, model: null, memory: null, browser_sites: [] };
 
 /** モデルの候補（入力欄の list に使う）。 */
 function ModelList() {
@@ -1093,6 +1131,19 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
                         placeholder="例: sonnet、opus"
                         onChange={(e) => update(sel, (x) => ({ ...x, model: e.target.value }))}
                       />
+                    </label>
+                    <label className="field">
+                      <span>ブラウザーで開いてよいサイト（1行に1つ。例: www.example.go.jp。サブドメインも含む。空ならブラウザーを使わせない）</span>
+                      <textarea
+                        className="memo"
+                        rows={3}
+                        value={t.browser_sites.join("\n")}
+                        placeholder="例: help.gcas.cloud.go.jp"
+                        onChange={(e) => update(sel, (x) => ({ ...x, browser_sites: e.target.value.split("\n") }))}
+                      />
+                      <small className="muted">
+                        ワーカーは、banto がホストで開く Chrome（この作業種別専用のプロファイル）を、ここに書いたサイトだけ操作できます。ログインなど人の操作が要る画面では、ワーカーが人に任せ、カードが「あなた待ち」になります。
+                      </small>
                     </label>
                     <label className="field">
                       <span>覚え書き（この種別のワーカーが、作業のたびに書き足して育てる。ここで直してもよい）</span>
@@ -1254,6 +1305,9 @@ function ArchiveDialog(props: { rev: number; onClose: () => void; onOpen: (c: Ca
 function CardDialog({
   card,
   approval,
+  browserWait,
+  onBrowserFront,
+  onBrowserDone,
   worker,
   onClose,
   onDeleted,
@@ -1265,6 +1319,9 @@ function CardDialog({
 }: {
   card: Card;
   approval?: Approval;
+  browserWait?: BrowserWait;
+  onBrowserFront: (w: BrowserWait) => void;
+  onBrowserDone: (w: BrowserWait) => void;
   worker?: SessionView;
   onClose: () => void;
   onDeleted: () => void;
@@ -1305,6 +1362,16 @@ function CardDialog({
             {worker.preparing === "waiting" ? "画面で答える" : "画面を見る"}
           </button>
         </div>
+      )}
+      {browserWait && (
+        <section className="card-section approval-box">
+          <h4>ブラウザーでの操作を待っています</h4>
+          <BrowserWaitText w={browserWait} className="card-approval" />
+          <div className="card-dialog-row">
+            <button className="btn small" onClick={() => onBrowserFront(browserWait)}>Chrome を前に出す</button>
+            <button className="btn small primary" onClick={() => onBrowserDone(browserWait)}>済んだ</button>
+          </div>
+        </section>
       )}
       {approval && (
         <section className="card-section approval-box">

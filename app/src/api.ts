@@ -57,6 +57,16 @@ export interface Overview {
   token_set: boolean;
   chat: ChatEntry[];
   manager_model: string | null;
+  /** ワーカーがブラウザーでの操作を人に任せて待っているもの */
+  browser_waits: BrowserWait[];
+}
+
+/** ブラウザーでの人の操作を待っているワーカー。 */
+export interface BrowserWait {
+  worker: string;
+  reason: string;
+  card: number | null;
+  at: string;
 }
 
 /** チャットの1件。from は master（あなた）・manager・banto（管理アプリの知らせ）。 */
@@ -86,6 +96,8 @@ export interface WorkType {
   model: string | null;
   /** 覚え書き（ワーカーが作業のたびに育てる） */
   memory: string | null;
+  /** ホストのブラウザーで開いてよいサイト（空ならブラウザーを使わない） */
+  browser_sites: string[];
 }
 
 export interface SetupView {
@@ -121,6 +133,8 @@ export const api = {
   unarchiveCard: (card: number) => invoke<void>("unarchive_card", { card }),
   /** カードを削除する（完了でなくても。かんばんにもアーカイブにも出なくなる） */
   deleteCard: (card: number) => invoke<void>("delete_card", { card }),
+  browserDone: (worker: string) => invoke<void>("browser_done", { worker }),
+  browserFront: (worker: string) => invoke<void>("browser_front", { worker }),
   archivedCards: () => invoke<ArchivedCard[]>("archived_cards"),
   cardHistory: (card: number) => invoke<[string, string, string][]>("card_history", { card }),
   startManager: () => invoke<void>("start_manager"),

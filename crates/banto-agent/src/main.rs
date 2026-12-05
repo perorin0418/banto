@@ -1,15 +1,17 @@
-//! banto-mailbox: 受け取り箱 MCP と hook の処理（設計書 4.4）。
+//! banto-agent: 受け取り箱 MCP と hook の処理（設計書 4.4）。
 //!
-//! - `banto-mailbox mcp`  … stdio の MCP サーバー。Claude Code が起動する。
-//! - `banto-mailbox hook` … Claude Code の hook から呼ばれ、標準入力の JSON から status.json を書く。
-//! - `banto-mailbox prepare` … 管理アプリがセッションを作る前に呼ぶ。今のディレクトリについて、
+//! - `banto-agent mcp`  … stdio の MCP サーバー。Claude Code が起動する。
+//! - `banto-agent hook` … Claude Code の hook から呼ばれ、標準入力の JSON から status.json を書く。
+//! - `banto-agent prepare` … 管理アプリがセッションを作る前に呼ぶ。今のディレクトリについて、
 //!   Claude Code の初回の確認を済ませた印を ~/.claude.json に書く（prepare.rs）。
 //!
 //! 環境変数（mcp と hook）:
 //! - `BANTO_NAME` 自分の名前（manager・worker-1 など）
 //! - `BANTO_ROLE` manager か worker
 //! - `BANTO_BOX`  自分の受け取り箱のパス
+//! - `BANTO_BROWSER` 1 なら、ブラウザーの道具を渡す（作業種別に開いてよいサイトがあるワーカーだけ）
 
+mod browser;
 mod hook;
 mod mcp;
 mod prepare;
@@ -31,6 +33,8 @@ pub struct Env {
     pub name: String,
     pub role: Role,
     pub sbox: SessionBox,
+    /// ブラウザーの道具を使えるか
+    pub browser: bool,
 }
 
 impl Env {
@@ -42,10 +46,12 @@ impl Env {
             other => bail!("環境変数 BANTO_ROLE は manager か worker にする（{other:?}）"),
         };
         let root = std::env::var("BANTO_BOX").context("環境変数 BANTO_BOX が無い")?;
+        let browser = role == Role::Worker && std::env::var("BANTO_BROWSER").as_deref() == Ok("1");
         Ok(Env {
             name,
             role,
             sbox: SessionBox::new(root),
+            browser,
         })
     }
 }
@@ -57,16 +63,16 @@ fn main() {
         Some("hook") => run_hook(),
         Some("prepare") => run_prepare(),
         Some("--version") => {
-            println!("banto-mailbox {}", env!("CARGO_PKG_VERSION"));
+            println!("banto-agent {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         _ => {
-            eprintln!("使い方: banto-mailbox mcp | banto-mailbox hook | banto-mailbox prepare");
+            eprintln!("使い方: banto-agent mcp | banto-agent hook | banto-agent prepare");
             std::process::exit(2);
         }
     };
     if let Err(e) = result {
-        eprintln!("banto-mailbox: {e:#}");
+        eprintln!("banto-agent: {e:#}");
         std::process::exit(1);
     }
 }

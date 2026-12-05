@@ -35,7 +35,7 @@ pub fn handle_line(env: &Env, line: &str) -> Option<String> {
             json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "banto-mailbox", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "banto-agent", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": tools::instructions(env),
             })
         }
@@ -74,6 +74,7 @@ mod tests {
             name: "manager".into(),
             role,
             sbox,
+            browser: false,
         }
     }
 

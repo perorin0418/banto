@@ -1,7 +1,8 @@
 //! banto の共通の型と、受け取り箱の読み書き。
 //!
-//! 管理アプリ（app/src-tauri）と受け取り箱 MCP（crates/banto-mailbox）の両方が使う。
+//! 管理アプリ（app/src-tauri）と受け取り箱 MCP（crates/banto-agent）の両方が使う。
 
+pub mod browser;
 pub mod mailbox;
 pub mod message;
 pub mod rules;

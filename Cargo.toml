@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/banto-core", "crates/banto-mailbox", "app/src-tauri"]
+members = ["crates/banto-core", "crates/banto-agent", "app/src-tauri"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 

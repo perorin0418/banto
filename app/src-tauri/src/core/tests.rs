@@ -136,7 +136,7 @@ fn setup(extra_rules: &str) -> T {
     let paths = Paths {
         data: dir.path().join("data"),
         koya_profiles: Some(dir.path().join("koya-profiles")),
-        mailbox_bin: MAILBOX_BIN.into(),
+        agent_bin: AGENT_BIN.into(),
     };
     paths.prepare().unwrap();
     fs::write(
@@ -213,7 +213,7 @@ fn manager_starts_read_only_with_prompt() {
     assert_eq!(calls[0], "ensure banto-manager ro=true");
     assert_eq!(
         calls[1],
-        "exec c-banto-manager /banto-bin/banto-mailbox prepare"
+        "exec c-banto-manager /banto-bin/banto-agent prepare"
     );
     assert!(calls[2].contains("--append-system-prompt-file /banto/manager/prompt.md"));
     assert!(!calls[2].contains("--dangerously-skip-permissions"));
@@ -622,6 +622,7 @@ fn save_setup_writes_work_types_and_token() {
         skip_permissions: skip,
         model: None,
         memory: None,
+        browser_sites: vec![],
     };
     t.core
         .save_setup(SetupInput {
@@ -1316,7 +1317,7 @@ fn extra_dirs_shared_in_chat() {
             .any(|x| x == &format!("cwd worker-1 {}", t.workdir))
     );
     assert!(calls.iter().any(
-        |x| x.starts_with("exec c-banto-dev /banto-bin/banto-mailbox prepare ")
+        |x| x.starts_with("exec c-banto-dev /banto-bin/banto-agent prepare ")
             && x.ends_with(&t.workdir)
     ));
     // ワーカーへの最初の指示に、見られるフォルダーが書き足される
@@ -1692,4 +1693,198 @@ fn delete_card_any_column() {
     t.core.tick();
     assert!(t.core.overview().unwrap().cards.is_empty());
     assert!(t.core.delete_card(c).is_err());
+}
+
+#[test]
+fn browser_relay_and_handoff() {
+    use crate::browser::fake::FakeBrowser;
+    use banto_core::browser::{BrowserOp, BrowserReply, BrowserRequest};
+    let mut t = setup("");
+    let rules = fs::read_to_string(t.core.paths.rules()).unwrap().replace(
+        "  - { profile: banto-dev,",
+        &format!(
+            "  - {{ name: 調べもの, profile: banto-web, workdirs: ['{}'], browser_sites: [example.go.jp] }}\n  - {{ profile: banto-dev,",
+            t.workdir
+        ),
+    );
+    fs::write(t.core.paths.rules(), rules).unwrap();
+    let fb = Arc::new(FakeBrowser::default());
+    t.core.set_browser(fb.clone());
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("お知らせを集める", "").unwrap();
+    let mut m = t.start_req("worker-1", Some(card));
+    if let Some(Request::StartWorker { profile, .. }) = &mut m.request {
+        *profile = "banto-web".into();
+    }
+    t.send("manager", m);
+    t.core.tick();
+    let sbox = t.sbox("worker-1");
+    // 開いてよいサイトのある作業種別のワーカーにだけ、ブラウザーの道具を渡す
+    let mcp = fs::read_to_string(sbox.root().join("mcp.json")).unwrap();
+    assert!(mcp.contains("BANTO_BROWSER"), "{mcp}");
+    let ask = |id: &str, op: BrowserOp| -> BrowserReply {
+        sbox.put_browser_request(&BrowserRequest { id: id.into(), op })
+            .unwrap();
+        for _ in 0..200 {
+            t.core.tick();
+            if let Some(r) = sbox.take_browser_reply(id).unwrap() {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("返事が来ない");
+    };
+    let r = ask(
+        "01",
+        BrowserOp::Open {
+            url: "https://www.example.go.jp/news".into(),
+        },
+    );
+    assert!(r.ok, "{}", r.text);
+    assert_eq!(fb.ops.lock().unwrap()[0].0, "worker-1");
+    let r = ask("02", BrowserOp::Screenshot);
+    assert!(
+        r.text.contains("/banto/worker-1/browser/shot-02.png"),
+        "{}",
+        r.text
+    );
+    assert!(sbox.screenshot_path("02").is_file());
+    // 人に任せると、カードは「あなた待ち」になり、チャットに出て、Chrome が前に出る
+    let r = ask(
+        "03",
+        BrowserOp::Handoff {
+            reason: "ログインしてください".into(),
+        },
+    );
+    assert!(r.ok);
+    let ov = t.core.overview().unwrap();
+    assert_eq!(ov.browser_waits.len(), 1);
+    assert_eq!(ov.browser_waits[0].reason, "ログインしてください");
+    assert_eq!(
+        ov.cards.iter().find(|c| c.id == card).unwrap().column,
+        Column::WaitingYou
+    );
+    assert!(
+        ov.chat
+            .iter()
+            .any(|c| c.text.contains("ブラウザーでの操作を頼んでいます"))
+    );
+    for _ in 0..100 {
+        if !fb.fronts.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(fb.fronts.lock().unwrap().as_slice(), ["worker-1"]);
+    // 待っている間は操作しない
+    let r = ask("04", BrowserOp::Snapshot);
+    assert!(!r.ok && r.text.contains("待っています"), "{}", r.text);
+    // 人が済ませたら、ワーカーに知らせて、カードを作業中に戻す
+    t.core.browser_done("worker-1").unwrap();
+    assert!(t.core.browser_done("worker-1").is_err());
+    let ov = t.core.overview().unwrap();
+    assert!(ov.browser_waits.is_empty());
+    assert_eq!(
+        ov.cards.iter().find(|c| c.id == card).unwrap().column,
+        Column::Working
+    );
+    assert!(
+        t.inbox_bodies("worker-1")
+            .iter()
+            .any(|b| b.contains("済ませました"))
+    );
+    assert!(ask("05", BrowserOp::Snapshot).ok);
+    // 記録には操作が残る（入力した文字は残さない）
+    let r = ask(
+        "06",
+        BrowserOp::Type {
+            reference: 1,
+            text: "ひみつの検索語".into(),
+            submit: false,
+        },
+    );
+    assert!(r.ok);
+    let log: Vec<String> = t
+        .core
+        .overview()
+        .unwrap()
+        .log
+        .iter()
+        .map(|l| l.text.clone())
+        .collect();
+    assert!(
+        log.iter()
+            .any(|l| l.contains("worker-1 がブラウザーで https://www.example.go.jp/news を開く"))
+    );
+    assert!(log.iter().any(|l| l.contains("7 文字を入れる")));
+    assert!(!log.iter().any(|l| l.contains("ひみつ")));
+    // 終わったらタブを閉じる
+    t.set_state("worker-1", State::Ended);
+    t.core.tick();
+    for _ in 0..100 {
+        if !fb.closed.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(fb.closed.lock().unwrap().as_slice(), ["worker-1"]);
+}
+
+#[test]
+fn browser_not_given_without_sites() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.send("manager", t.start_req("worker-1", None));
+    t.core.tick();
+    let sbox = t.sbox("worker-1");
+    let mcp = fs::read_to_string(sbox.root().join("mcp.json")).unwrap();
+    assert!(!mcp.contains("BANTO_BROWSER"));
+    // 道具を使えないワーカーが依頼を置いても、断る
+    sbox.put_browser_request(&banto_core::browser::BrowserRequest {
+        id: "01".into(),
+        op: banto_core::browser::BrowserOp::Snapshot,
+    })
+    .unwrap();
+    t.core.tick();
+    let r = sbox.take_browser_reply("01").unwrap().unwrap();
+    assert!(!r.ok && r.text.contains("使えません"));
+}
+
+#[test]
+fn browser_sites_in_settings() {
+    let t = setup("");
+    let mut v = t.core.setup().unwrap();
+    v.work_types[0].name = "調べもの".into();
+    v.work_types[0].browser_sites = vec![
+        "https://Example.go.jp/news".into(),
+        "example.go.jp".into(),
+        "".into(),
+    ];
+    let input = SetupInput {
+        work_types: v.work_types.clone(),
+        token: None,
+        common: None,
+        manager_model: None,
+    };
+    t.core.save_setup(input).unwrap();
+    let v = t.core.setup().unwrap();
+    assert_eq!(
+        v.work_types[0].browser_sites,
+        vec!["example.go.jp".to_string()]
+    );
+    let text = fs::read_to_string(t.core.paths.rules()).unwrap();
+    assert!(text.contains("browser_sites:"), "{text}");
+    // 広すぎるものは断る
+    let mut bad = v.work_types.clone();
+    bad[0].browser_sites = vec!["jp".into()];
+    assert!(
+        t.core
+            .save_setup(SetupInput {
+                work_types: bad,
+                token: None,
+                common: None,
+                manager_model: None,
+            })
+            .is_err()
+    );
 }

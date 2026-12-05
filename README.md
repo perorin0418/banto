@@ -11,7 +11,7 @@ Claude Code の複数のセッションを、番頭（manager）と金庫番（�
 | 場所 | 中身 |
 |---|---|
 | `crates/banto-core` | 共通の型（メッセージ・規則・状態）と受け取り箱の読み書き |
-| `crates/banto-mailbox` | 受け取り箱 MCP と hook の処理（コンテナの中で動く Linux 用のバイナリ） |
+| `crates/banto-agent` | コンテナの中で動く banto の代理（Linux 用のバイナリ）。受け取り箱 MCP（番頭とワーカーの道具）・hook の処理・Claude Code の初回の設定を受け持つ。v0.4.1 までの名前は banto-mailbox |
 | `app/src-tauri` | 管理アプリの裏側（配達係・起動・かんばん・ターミナル） |
 | `app/src` | 管理アプリの画面（React） |
 | `profiles` | banto 用の koya プロファイル（管理アプリが起動時に koya の置き場所へ書く） |
@@ -24,14 +24,14 @@ Claude Code の複数のセッションを、番頭（manager）と金庫番（�
 ```bash
 export CARGO_TARGET_DIR=/var/tmp/banto-target
 dohyo cargo test --workspace                       # テスト
-dohyo cargo build -p banto-mailbox -p banto        # ビルド
+dohyo cargo build -p banto-agent -p banto        # ビルド
 
 # 画面の開発サーバー（別の端末で）
 cd app && node node_modules/vite/bin/vite.js --port 1420 --strictPort
 
 # 管理アプリ（データディレクトリと作業ディレクトリは、コンテナのランタイムから見える場所に置く）
 BANTO_DATA_DIR=<試験用のデータディレクトリ> \
-BANTO_MAILBOX_BIN=$CARGO_TARGET_DIR/debug/banto-mailbox \
+BANTO_AGENT_BIN=$CARGO_TARGET_DIR/debug/banto-agent \
 BANTO_KOYA=$(command -v koya) \
 $CARGO_TARGET_DIR/debug/banto
 ```
@@ -45,7 +45,8 @@ D: ドライブ（`/d`・`/mnt/d`）の上では、開発サーバーがファ�
 | 環境変数 | 意味 |
 |---|---|
 | `BANTO_DATA_DIR` | データディレクトリ（規則ファイル・かんばん・受け取り箱）。省略するとアプリのデータディレクトリ |
-| `BANTO_MAILBOX_BIN` | コンテナに渡す banto-mailbox の場所 |
+| `BANTO_AGENT_BIN` | コンテナに渡す banto-agent の場所 |
+| `BANTO_CHROME` | ブラウザーの中継に使う Chrome（または Edge）の場所。無ければ決まった場所から探す（設計書 4.12） |
 | `BANTO_KOYA` / `BANTO_DOCKER` | koya と docker のコマンド |
 | `BANTO_KOYA_PROFILES` | koya のユーザー定義プロファイルの置き場所 |
 | `BANTO_CLAUDE_TOKEN` | Claude Code のトークン。`<データ>/claude-token` が無いときだけ使う |
@@ -62,12 +63,12 @@ claude setup-token
 
 ## Windows 用の exe
 
-画面（`app/dist`）と、コンテナの中で動く `banto-mailbox`（Linux 用）は WSL で作り、exe は Windows で作る。
+画面（`app/dist`）と、コンテナの中で動く `banto-agent`（Linux 用）は WSL で作り、exe は Windows で作る。
 
 ```sh
 # WSL（または koya の中）で
 (cd app && npm run build)
-cargo build --release -p banto-mailbox
+cargo build --release -p banto-agent
 ```
 
 ```bat
@@ -76,7 +77,7 @@ set "CARGO_TARGET_DIR=%TEMP%\banto-target-win"
 cargo build --release -p banto --features tauri/custom-protocol
 ```
 
-exe は `%TEMP%\banto-target-win\release\banto.exe` にできる。`banto.exe` と同じフォルダーに Linux 用の `banto-mailbox` を置く。banto は、環境変数 `BANTO_MAILBOX_BIN` → exe と同じフォルダー → 同梱のリソース、の順に探す。
+exe は `%TEMP%\banto-target-win\release\banto.exe` にできる。`banto.exe` と同じフォルダーに Linux 用の `banto-agent` を置く。banto は、環境変数 `BANTO_AGENT_BIN` → exe と同じフォルダー → 同梱のリソース、の順に探す。
 データディレクトリは既定で `%APPDATA%\banto`。トークンが無いと、起動したときに「設定」の画面が開く。作業種別（名前・koya のプロファイル・作業ディレクトリ・確認なしで動かすか）と、Claude Code のトークンを入れて保存する（規則ファイルの `workers` と、データディレクトリの `claude-token` に書かれる）。後から変えるときは、右上の「設定」から開く。作業種別のプロファイルが koya に無ければ、banto が作る。manager の作業ディレクトリは、データディレクトリの `manager-workdir`（空のフォルダー）を自動で使う。
 
 ## 自動アップデートとリリース
@@ -85,7 +86,7 @@ banto.exe は、起動時と6時間ごとに GitHub の最新リリースを確�
 
 リリースには、次の2つを添える（どちらが欠けても自動アップデートは動かない）。
 
-- `banto-windows-x64.zip`: `banto-windows-x64/banto.exe` と `banto-windows-x64/banto-mailbox` を入れる
+- `banto-windows-x64.zip`: `banto-windows-x64/banto.exe` と `banto-windows-x64/banto-agent` を入れる。v0.4.1 までの自動アップデートは `banto-mailbox` の名前でしか取り出さないので、同じ中身を `banto-windows-x64/banto-mailbox` としても入れる（古い版から上がってくる人がいなくなるまで）
 - `SHA256SUMS`: `sha256sum banto-windows-x64.zip` の出力（`<ハッシュ>  banto-windows-x64.zip`）
 
 版は `Cargo.toml`（workspace）・`app/src-tauri/tauri.conf.json`・`app/package.json` の3か所をそろえて上げ、タグは `v<版>` にする。試験では、環境変数 `BANTO_UPDATE_FEED` に、GitHub の API と同じ形の JSON の場所（`file://` も可）を渡す。

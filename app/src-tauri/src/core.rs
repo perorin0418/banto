@@ -17,9 +17,11 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::browser::{BrowserHost, NoBrowser};
 use crate::db::{Approval, Card, ChatEntry, Db, LogEntry, SessionRow};
 use crate::prep::Prep;
 use crate::runtime::{ContainerSpec, Mount, Runtime, container_path, same_path};
+use banto_core::browser::{BrowserOp, BrowserReply};
 
 /// ホスト側のディレクトリ（設計書 4.2）。
 #[derive(Debug, Clone)]
@@ -27,9 +29,9 @@ pub struct Paths {
     pub data: PathBuf,
     /// koya のユーザー定義プロファイルの置き場所。作業種別のプロファイルをここに作る（None なら作らない）
     pub koya_profiles: Option<PathBuf>,
-    /// コンテナの中の banto-mailbox の場所（/banto-bin/banto-mailbox-<中身のハッシュ>）。
+    /// コンテナの中の banto-agent の場所（/banto-bin/banto-agent-<中身のハッシュ>）。
     /// 中身ごとに名前を変えるのは、動いているコンテナが、上書きされたファイルの古い中身を覚えていて壊れるのを防ぐため（4.6）。
-    pub mailbox_bin: String,
+    pub agent_bin: String,
 }
 
 impl Paths {
@@ -137,6 +139,10 @@ impl Paths {
     pub fn spaces(&self) -> PathBuf {
         self.data.join("spaces")
     }
+    /// 作業種別ごとの、ホストのブラウザーのプロファイル（ログインの状態を作業種別ごとに分ける）。
+    pub fn browser_profile(&self, work_type: &str) -> PathBuf {
+        self.data.join("browser").join(short_hash(work_type))
+    }
     pub fn manager_workdir(&self) -> PathBuf {
         self.data.join("manager-workdir")
     }
@@ -228,6 +234,17 @@ pub struct Overview {
     pub chat: Vec<ChatEntry>,
     /// manager のモデル（規則ファイル。無ければ Claude Code の既定）
     pub manager_model: Option<String>,
+    /// ワーカーがブラウザーでの操作を人に任せて待っているもの
+    pub browser_waits: Vec<BrowserWait>,
+}
+
+/// ブラウザーでの人の操作を待っているワーカー。
+#[derive(Debug, Clone, Serialize)]
+pub struct BrowserWait {
+    pub worker: String,
+    pub reason: String,
+    pub card: Option<i64>,
+    pub at: String,
 }
 
 /// 作業種別（規則ファイルの workers の1行）。「設定」の画面で編集する。
@@ -245,6 +262,9 @@ pub struct WorkType {
     /// 覚え書き（ワーカーが作業のたびに育てる）。保存のとき None なら変えない
     #[serde(default)]
     pub memory: Option<String>,
+    /// ホストのブラウザーで開いてよいサイト（空ならブラウザーの道具を渡さない）
+    #[serde(default)]
+    pub browser_sites: Vec<String>,
 }
 
 /// アーカイブしたカード。
@@ -323,6 +343,8 @@ struct Mem {
     starting: HashMap<String, DateTime<Local>>,
     /// コンテナを準備中のセッション（準備が終わったら起動する）
     pending: HashMap<String, Pending>,
+    /// ブラウザーでの人の操作を待っているワーカー
+    browser_waits: HashMap<String, BrowserWait>,
     ticks: u64,
     rules_error: Option<String>,
 }
@@ -384,6 +406,7 @@ enum Begun {
 pub struct Core {
     paths: Paths,
     runtime: Box<dyn Runtime>,
+    browser: Arc<dyn BrowserHost>,
     inner: Mutex<(Db, Mem)>,
 }
 
@@ -407,8 +430,14 @@ impl Core {
         Ok(Core {
             paths,
             runtime,
+            browser: Arc::new(NoBrowser),
             inner: Mutex::new((db, mem)),
         })
+    }
+
+    /// ホストのブラウザーを使えるようにする（アプリの起動時。テストでは偽物）。
+    pub fn set_browser(&mut self, b: Arc<dyn BrowserHost>) {
+        self.browser = b;
     }
 
     #[cfg(test)]
@@ -417,6 +446,7 @@ impl Core {
         Ok(Core {
             paths,
             runtime,
+            browser: Arc::new(NoBrowser),
             inner: Mutex::new((Db::open_in_memory()?, Mem::default())),
         })
     }
@@ -503,16 +533,20 @@ impl Core {
         sbox.create()?;
         let _ = fs::remove_file(sbox.status_path());
         // ワーカーには、共通の指示と、作業種別の覚え書きを渡す（覚え書きは作業のあとに取り込む）
-        let work_type = if role == "worker" {
+        let (work_type, browser) = if role == "worker" {
             let rules = self.rules(mem);
-            rules
+            let w = rules
                 .workers
                 .iter()
-                .find(|w| w.profile == profile && w.workdirs.iter().any(|d| same_path(d, workdir)))
-                .and_then(|w| w.name.clone())
+                .find(|w| w.profile == profile && w.workdirs.iter().any(|d| same_path(d, workdir)));
+            (
+                w.and_then(|w| w.name.clone()),
+                w.is_some_and(|w| w.name.is_some() && !w.browser_sites.is_empty()),
+            )
         } else {
-            None
+            (None, false)
         };
+        banto_core::browser::clear_browser_dir(&sbox);
         let prompt = if role == "worker" {
             let memory = work_type
                 .as_deref()
@@ -537,7 +571,8 @@ impl Core {
             role,
             l.skip_permissions,
             prompt.as_deref(),
-            &self.paths.mailbox_bin,
+            &self.paths.agent_bin,
+            browser,
         )?;
 
         let spec = ContainerSpec {
@@ -598,7 +633,7 @@ impl Core {
             l.workdir.as_str(),
         );
         // 初回の確認（テーマ・フォルダーの信頼）で止まらないようにする。
-        let mut prepare = vec![self.paths.mailbox_bin.clone(), "prepare".to_string()];
+        let mut prepare = vec![self.paths.agent_bin.clone(), "prepare".to_string()];
         let start_dir = space.as_ref().map(|_| container_path(workdir));
         if let Some(d) = &start_dir {
             prepare.push(d.clone());
@@ -969,7 +1004,9 @@ impl Core {
     }
 
     /// 追加のフォルダーを見せるために作った専用のコンテナとフォルダーを片付ける（失敗は記録だけ）。
+    /// ブラウザーのタブも閉じる。
     fn release_space(&self, db: &Db, s: &SessionRow) {
+        self.release_browser(s);
         let Some(space) = &s.space else {
             return;
         };
@@ -979,6 +1016,211 @@ impl Core {
         }
         let _ = fs::remove_dir_all(space);
         let _ = db.log(&format!("{} の専用のコンテナを片付けた", s.name));
+    }
+
+    /// ワーカーのブラウザーのタブを閉じ、依頼の置き場所を片付ける。
+    fn release_browser(&self, s: &SessionRow) {
+        banto_core::browser::clear_browser_dir(&SessionBox::new(&s.box_dir));
+        let Some(t) = &s.work_type else { return };
+        let host = self.browser.clone();
+        let profile = self.paths.browser_profile(t);
+        let name = s.name.clone();
+        std::thread::spawn(move || host.close_tab(&profile, &name));
+    }
+
+    /// ワーカーのブラウザーの依頼を受け付ける。操作は別のスレッドでし、返事を受け取り箱の browser/ に置く。
+    fn drain_browser(
+        &self,
+        db: &Db,
+        mem: &mut Mem,
+        rules: &Rules,
+        s: &SessionRow,
+        rep: &mut TickReport,
+    ) -> Result<()> {
+        if s.role != "worker" {
+            return Ok(());
+        }
+        let sbox = SessionBox::new(&s.box_dir);
+        let reqs = sbox.list_browser_requests()?;
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        let work_type = s.work_type.clone().unwrap_or_default();
+        let sites: Vec<String> = rules
+            .workers
+            .iter()
+            .find(|w| w.name.as_deref() == Some(work_type.as_str()))
+            .map(|w| w.browser_sites.clone())
+            .unwrap_or_default();
+        for (path, r) in reqs {
+            // 受け付けた印に名前を変える（2回扱わない）
+            let running = path.with_file_name(format!("run-{}.json", r.id));
+            if fs::rename(&path, &running).is_err() {
+                continue;
+            }
+            let reply = |ok: bool, text: String| -> Result<()> {
+                sbox.put_browser_reply(&BrowserReply {
+                    id: r.id.clone(),
+                    ok,
+                    text,
+                })?;
+                let _ = fs::remove_file(&running);
+                Ok(())
+            };
+            if sites.is_empty() {
+                reply(
+                    false,
+                    "この作業種別では、ブラウザーは使えません（開いてよいサイトが決まっていません）".into(),
+                )?;
+                continue;
+            }
+            if !matches!(r.op, BrowserOp::Snapshot | BrowserOp::Wait { .. }) {
+                db.log(&format!("{} がブラウザーで {}", s.name, r.op.describe()))?;
+                rep.changed = true;
+            }
+            if let BrowserOp::Handoff { reason } = &r.op {
+                self.browser_handoff(db, mem, s, reason, rep)?;
+                reply(
+                    true,
+                    "人に頼みました。済むと受け取り箱に知らせが届きます。それまでブラウザーは操作せず、知らせを read_inbox で受け取ってから続けてください。".into(),
+                )?;
+                let host = self.browser.clone();
+                let profile = self.paths.browser_profile(&work_type);
+                let name = s.name.clone();
+                std::thread::spawn(move || {
+                    let _ = host.front(&profile, &name);
+                });
+                continue;
+            }
+            if mem.browser_waits.contains_key(&s.name) {
+                reply(
+                    false,
+                    "人がブラウザーで操作するのを待っています。済んだ知らせが受け取り箱に届いてから続けてください".into(),
+                )?;
+                continue;
+            }
+            let host = self.browser.clone();
+            let profile = self.paths.browser_profile(&work_type);
+            let tab = s.name.clone();
+            let op = r.op.clone();
+            let sites = sites.clone();
+            let shot = sbox.screenshot_path(&r.id);
+            let shot_in = banto_core::browser::screenshot_in_container(&s.name, &r.id);
+            let sbox = sbox.clone();
+            let id = r.id.clone();
+            std::thread::spawn(move || {
+                let (ok, text) = match host.run(&profile, &tab, &op, &sites, (&shot, &shot_in)) {
+                    Ok(t) => (true, t),
+                    Err(e) => (false, format!("{e:#}")),
+                };
+                let _ = sbox.put_browser_reply(&BrowserReply { id, ok, text });
+                let _ = fs::remove_file(&running);
+            });
+        }
+        Ok(())
+    }
+
+    /// ワーカーがブラウザーでの操作を人に任せた。カードを「あなた待ち」にし、チャットと通知で知らせる。
+    fn browser_handoff(
+        &self,
+        db: &Db,
+        mem: &mut Mem,
+        s: &SessionRow,
+        reason: &str,
+        rep: &mut TickReport,
+    ) -> Result<()> {
+        mem.browser_waits.insert(
+            s.name.clone(),
+            BrowserWait {
+                worker: s.name.clone(),
+                reason: reason.to_string(),
+                card: s.card,
+                at: now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            },
+        );
+        if let Some(c) = s.card {
+            set_card(
+                db,
+                mem,
+                c,
+                Some(Column::WaitingYou),
+                None,
+                Some(&format!(
+                    "{} がブラウザーでの操作を待っている: {reason}",
+                    s.name
+                )),
+                APP_NAME,
+            )?;
+        }
+        db.add_chat(
+            APP_NAME,
+            &format!(
+                "{} がブラウザーでの操作を頼んでいます: {reason}\nbanto が開いた Chrome（前に出しました）で操作し、済んだら「済んだ」を押してください。",
+                s.name
+            ),
+        )?;
+        rep.alerts.push(Alert {
+            title: format!("{} がブラウザーでの操作を待っています", s.name),
+            body: reason.to_string(),
+        });
+        self.notice(
+            db,
+            "manager",
+            &format!(
+                "{} が、主人にブラウザーでの操作を頼みました: {reason}",
+                s.name
+            ),
+            s.card,
+        )?;
+        Ok(())
+    }
+
+    /// 人がブラウザーでの操作を済ませた（人の操作）。ワーカーに知らせ、カードを作業中に戻す。
+    pub fn browser_done(&self, name: &str) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let (db, mem) = &mut *g;
+        let w = mem
+            .browser_waits
+            .remove(name)
+            .with_context(|| format!("{name} はブラウザーでの操作を待っていません"))?;
+        if let Some(c) = w.card
+            && db.card(c)?.is_some_and(|c| c.column == Column::WaitingYou)
+        {
+            set_card(db, mem, c, Some(Column::Working), None, None, "あなた")?;
+        }
+        db.log(&format!("あなたが {name} のブラウザーでの操作を済ませた"))?;
+        db.add_chat(
+            APP_NAME,
+            &format!("{name} に、ブラウザーでの操作が済んだことを伝えました"),
+        )?;
+        self.notice(
+            db,
+            name,
+            "主人がブラウザーでの操作を済ませました。browser_snapshot で今のページを読んで、続けてください。",
+            w.card,
+        )?;
+        self.write_board(db)?;
+        Ok(())
+    }
+
+    /// ワーカーのブラウザーのタブを前に出す（人の操作）。
+    pub fn browser_front(&self, name: &str) -> Result<()> {
+        let g = self.inner.lock().unwrap();
+        let s =
+            g.0.session(name)?
+                .filter(|s| s.ended_at.is_none())
+                .with_context(|| format!("{name} は動いていません"))?;
+        let t = s
+            .work_type
+            .with_context(|| format!("{name} は作業種別が分かりません"))?;
+        let host = self.browser.clone();
+        let profile = self.paths.browser_profile(&t);
+        let name = name.to_string();
+        drop(g);
+        std::thread::spawn(move || {
+            let _ = host.front(&profile, &name);
+        });
+        Ok(())
     }
 
     /// 追加で見せるフォルダーを確かめる。無い・データディレクトリに重なる、なら Err。
@@ -1204,6 +1446,17 @@ impl Core {
         let sessions = db.live_sessions()?;
         for s in &sessions {
             self.drain_outbox(db, mem, &rules, s, rep)?;
+        }
+        // 終わったワーカーの「人の操作待ち」は消す
+        mem.browser_waits
+            .retain(|k, _| sessions.iter().any(|s| &s.name == k));
+        for s in &sessions {
+            if let Err(e) = self.drain_browser(db, mem, &rules, s, rep) {
+                db.log(&format!(
+                    "{} のブラウザーの依頼を扱えなかった: {e:#}",
+                    s.name
+                ))?;
+            }
         }
         let sessions = db.live_sessions()?;
         self.patrol(mem, &rules, &sessions)?;
@@ -1749,7 +2002,7 @@ impl Core {
         let allowed = Rules::load(&self.paths.rules()).ok().map(|r| {
             json!({
                 "workers": r.workers.iter().map(|w| json!({
-                    "name": w.name, "profile": w.profile, "workdirs": w.workdirs, "skip_permissions": w.skip_permissions,
+                    "name": w.name, "profile": w.profile, "workdirs": w.workdirs, "skip_permissions": w.skip_permissions, "browser_sites": w.browser_sites,
                     "dockerfile": self.paths.read_profile(&w.profile),
                     "model": w.model,
                 })).collect::<Vec<_>>(),
@@ -2113,6 +2366,7 @@ impl Core {
                         .name
                         .as_deref()
                         .map(|n| Paths::read_text(&self.paths.memory(n))),
+                    browser_sites: w.browser_sites.clone(),
                 })
                 .collect(),
             common: Paths::read_text(&self.paths.common()),
@@ -2137,13 +2391,15 @@ impl Core {
             if workers.iter().any(|w| w.name.as_deref() == Some(name)) {
                 bail!("作業種別「{name}」が2つあります");
             }
-            let w = work_type_rule(
+            let mut w = work_type_rule(
                 name,
                 t.profile.trim(),
                 &t.workdirs,
                 t.skip_permissions,
                 t.model.clone(),
             )?;
+            w.browser_sites = norm_sites(&t.browser_sites)
+                .with_context(|| format!("作業種別「{name}」の開いてよいサイト"))?;
             for d in &w.workdirs {
                 self.paths.check_shareable(d)?;
             }
@@ -2458,11 +2714,39 @@ impl Core {
             manager_configured: true,
             token_set: self.paths.read_token().ok().flatten().is_some(),
             chat: db.recent_chat(200)?,
+            browser_waits: {
+                let mut v: Vec<BrowserWait> = mem.browser_waits.values().cloned().collect();
+                v.sort_by(|a, b| a.at.cmp(&b.at));
+                v
+            },
             manager_model: Rules::load(&self.paths.rules())
                 .ok()
                 .and_then(|r| r.manager.model),
         })
     }
+}
+
+/// 開いてよいサイトをそろえる（ホスト名だけにし、重なりを除く）。広すぎるもの（トップレベルだけ）は断る。
+fn norm_sites(sites: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for s in sites {
+        let n = banto_core::browser::normalize_site(s);
+        if n.is_empty() {
+            continue;
+        }
+        if !n.contains('.') && n != "localhost" {
+            bail!("{s} は広すぎます（例: example.go.jp のように、ホスト名で書いてください）");
+        }
+        if n.chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        {
+            bail!("{s} はホスト名として読めません");
+        }
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    Ok(out)
 }
 
 /// 文の中に書かれたフォルダーのパスのうち、実際にあるもの（ドライブのルートなど、広すぎるものは除く）。
@@ -2700,6 +2984,7 @@ fn work_type_rule(
         workdirs: dirs,
         skip_permissions,
         model,
+        browser_sites: Vec::new(),
     })
 }
 
@@ -2774,8 +3059,8 @@ fn with_secrets(name: &str, cmd: Vec<String>) -> Vec<String> {
     v
 }
 
-/// コンテナの中の banto-mailbox の場所（名前を変えずに置いていた前の版のもの。テストと、置けなかったときに使う）。
-pub const MAILBOX_BIN: &str = "/banto-bin/banto-mailbox";
+/// コンテナの中の banto-agent の場所（名前を変えずに置いていた前の版のもの。テストと、置けなかったときに使う）。
+pub const AGENT_BIN: &str = "/banto-bin/banto-agent";
 
 /// 受け取り箱に、MCP の設定・hook の設定・指示文を書く。
 fn write_session_files(
@@ -2784,13 +3069,18 @@ fn write_session_files(
     role: &str,
     skip_permissions: bool,
     worker_prompt: Option<&str>,
-    mailbox_bin: &str,
+    agent_bin: &str,
+    browser: bool,
 ) -> Result<()> {
     let b = format!("/banto/{name}");
-    let env = json!({ "BANTO_NAME": name, "BANTO_ROLE": role, "BANTO_BOX": b });
+    let mut env = json!({ "BANTO_NAME": name, "BANTO_ROLE": role, "BANTO_BOX": b });
+    if browser {
+        // 作業種別に開いてよいサイトがあるワーカーにだけ、ブラウザーの道具を渡す
+        env["BANTO_BROWSER"] = json!("1");
+    }
     let mcp = json!({
         "mcpServers": {
-            "banto": { "type": "stdio", "command": mailbox_bin, "args": ["mcp"], "env": env }
+            "banto": { "type": "stdio", "command": agent_bin, "args": ["mcp"], "env": env }
         }
     });
     fs::write(
@@ -2798,7 +3088,7 @@ fn write_session_files(
         serde_json::to_string_pretty(&mcp)?,
     )?;
 
-    let hook_cmd = format!("{mailbox_bin} hook");
+    let hook_cmd = format!("{agent_bin} hook");
     let hook = |_: &str| json!([{ "hooks": [{ "type": "command", "command": hook_cmd }] }]);
     let mut hooks = serde_json::Map::new();
     for ev in [

@@ -18,7 +18,7 @@ pub struct ContainerSpec {
     pub workdir: String,
     /// コンテナの /banto に渡す、ホスト側の受け取り箱のディレクトリ
     pub mailbox_dir: PathBuf,
-    /// コンテナの /banto-bin に読み取りだけで渡す、banto-mailbox の置き場所
+    /// コンテナの /banto-bin に読み取りだけで渡す、banto-agent の置き場所
     pub bin_dir: PathBuf,
     /// 作業ディレクトリを読み取りだけで渡すか
     pub read_only: bool,

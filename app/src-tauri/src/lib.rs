@@ -1,5 +1,6 @@
 //! banto の管理アプリ（Tauri の裏側）。
 
+mod browser;
 mod core;
 mod db;
 mod prep;
@@ -95,6 +96,20 @@ async fn delete_card(app: State<'_, App>, handle: AppHandle, card: i64) -> CmdRe
     let r = blocking(move || core.delete_card(card)).await;
     let _ = handle.emit("overview-changed", ());
     r
+}
+
+#[tauri::command]
+async fn browser_done(app: State<'_, App>, handle: AppHandle, worker: String) -> CmdResult<()> {
+    let core = app.core.clone();
+    let r = blocking(move || core.browser_done(&worker)).await;
+    let _ = handle.emit("overview-changed", ());
+    r
+}
+
+#[tauri::command]
+async fn browser_front(app: State<'_, App>, worker: String) -> CmdResult<()> {
+    let core = app.core.clone();
+    blocking(move || core.browser_front(&worker)).await
 }
 
 #[tauri::command]
@@ -312,30 +327,35 @@ fn data_dir(handle: &AppHandle) -> anyhow::Result<PathBuf> {
     Ok(handle.path().app_data_dir()?)
 }
 
-/// コンテナに渡す banto-mailbox（Linux 用）を、データディレクトリの bin に置く。
-/// 置き場所は BANTO_MAILBOX_BIN（開発中）か、アプリに同梱したもの。
-/// banto-mailbox を、データディレクトリの bin に置き、コンテナの中の場所（/banto-bin/<名前>）を返す。
-/// 中身ごとに別の名前（banto-mailbox-<ハッシュ>）で置き、上書きしない。動いているコンテナは /banto-bin を
+/// コンテナに渡す banto-agent（Linux 用）を、データディレクトリの bin に置く。
+/// 置き場所は BANTO_AGENT_BIN（開発中）か、アプリに同梱したもの。
+/// banto-agent を、データディレクトリの bin に置き、コンテナの中の場所（/banto-bin/<名前>）を返す。
+/// 中身ごとに別の名前（banto-agent-<ハッシュ>）で置き、上書きしない。動いているコンテナは /banto-bin を
 /// 9p などでマウントしていて、上書きすると古い中身と新しい中身が混ざって壊れる（2026-12-05、Windows で確認）。
-fn install_mailbox_bin(handle: &AppHandle, bin_dir: &std::path::Path) -> anyhow::Result<String> {
+fn install_agent_bin(handle: &AppHandle, bin_dir: &std::path::Path) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
-    // 探す順: 環境変数 BANTO_MAILBOX_BIN → 実行ファイルと同じフォルダー → 同梱のリソース
-    let beside_exe = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("banto-mailbox")))
-        .filter(|p| p.is_file());
-    let src = match std::env::var("BANTO_MAILBOX_BIN") {
+    // 探す順: 環境変数 BANTO_AGENT_BIN → 実行ファイルと同じフォルダー → 同梱のリソース。
+    // 前の名前（banto-mailbox）も探す。v0.4.1 までの自動アップデートは banto-mailbox の名前でしか置かないため
+    let beside_exe = std::env::current_exe().ok().and_then(|e| {
+        let d = e.parent()?.to_path_buf();
+        ["banto-agent", LEGACY_AGENT]
+            .iter()
+            .map(|n| d.join(n))
+            .find(|p| p.is_file())
+    });
+    let src = match std::env::var("BANTO_AGENT_BIN").or_else(|_| std::env::var("BANTO_MAILBOX_BIN"))
+    {
         Ok(p) => PathBuf::from(p),
         Err(_) => match beside_exe {
             Some(p) => p,
             None => handle.path().resolve(
-                "resources/banto-mailbox",
+                "resources/banto-agent",
                 tauri::path::BaseDirectory::Resource,
             )?,
         },
     };
     if !src.exists() {
-        anyhow::bail!("banto-mailbox が見つからない（{}）", src.display());
+        anyhow::bail!("banto-agent が見つからない（{}）", src.display());
     }
     let bytes = std::fs::read(&src)?;
     let hash: String = Sha256::digest(&bytes)
@@ -343,7 +363,7 @@ fn install_mailbox_bin(handle: &AppHandle, bin_dir: &std::path::Path) -> anyhow:
         .take(4)
         .map(|b| format!("{b:02x}"))
         .collect();
-    let name = format!("banto-mailbox-{hash}");
+    let name = format!("banto-agent-{hash}");
     let dest = bin_dir.join(&name);
     if !dest.is_file() {
         // 書きかけを見せないよう、別の名前で書いてから名前を変える
@@ -361,7 +381,7 @@ fn install_mailbox_bin(handle: &AppHandle, bin_dir: &std::path::Path) -> anyhow:
         .filter_map(|e| e.ok())
         .filter(|e| {
             let n = e.file_name().to_string_lossy().to_string();
-            n.starts_with("banto-mailbox-") && n != name
+            n.starts_with("banto-agent-") && n != name
         })
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
@@ -369,7 +389,48 @@ fn install_mailbox_bin(handle: &AppHandle, bin_dir: &std::path::Path) -> anyhow:
     for (_, p) in old.into_iter().skip(2) {
         let _ = std::fs::remove_file(p);
     }
+    remove_legacy_agents(bin_dir);
     Ok(format!("/banto-bin/{name}"))
+}
+
+/// 前の名前（banto-mailbox）。v0.4.2 で banto-agent に変えた。
+const LEGACY_AGENT: &str = "banto-mailbox";
+
+/// 前の名前で置いた banto-mailbox-<ハッシュ> を、どのセッションも使っていなければ消す。
+/// 名前を変える前に作ったセッション（mcp.json がそのファイルを指している）が残っている間は消さない。
+fn remove_legacy_agents(bin_dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(bin_dir) else {
+        return;
+    };
+    let legacy: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(&format!("{LEGACY_AGENT}-")))
+        .collect();
+    if legacy.is_empty() {
+        return;
+    }
+    // 受け取り箱（<データ>/mailbox/<コンテナ>/<名前>/mcp.json）が指しているもの
+    let mut used = String::new();
+    if let Some(data) = bin_dir.parent()
+        && let Ok(groups) = std::fs::read_dir(data.join("mailbox"))
+    {
+        for g in groups.filter_map(|e| e.ok()) {
+            let Ok(boxes) = std::fs::read_dir(g.path()) else {
+                continue;
+            };
+            for b in boxes.filter_map(|e| e.ok()) {
+                if let Ok(t) = std::fs::read_to_string(b.path().join("mcp.json")) {
+                    used.push_str(&t);
+                }
+            }
+        }
+    }
+    for n in legacy {
+        if !used.contains(&n) {
+            let _ = std::fs::remove_file(bin_dir.join(&n));
+        }
+    }
 }
 
 /// banto 用の koya プロファイル（リポジトリの profiles/）。
@@ -460,11 +521,11 @@ pub fn run() {
             let mut paths = Paths {
                 data: data_dir(&handle)?,
                 koya_profiles: koya_profiles_dir().ok(),
-                mailbox_bin: crate::core::MAILBOX_BIN.into(),
+                agent_bin: crate::core::AGENT_BIN.into(),
             };
             paths.prepare()?;
-            match install_mailbox_bin(&handle, &paths.bin()) {
-                Ok(p) => paths.mailbox_bin = p,
+            match install_agent_bin(&handle, &paths.bin()) {
+                Ok(p) => paths.agent_bin = p,
                 Err(e) => eprintln!("banto: {e:#}"),
             }
             if let Err(e) = install_profiles() {
@@ -478,7 +539,9 @@ pub fn run() {
                     }
                 }
             }
-            let core = Arc::new(Core::new(paths, Box::new(Koya::from_env()))?);
+            let mut core = Core::new(paths, Box::new(Koya::from_env()))?;
+            core.set_browser(Arc::new(browser::Chrome::new()));
+            let core = Arc::new(core);
             app.manage(App {
                 core: core.clone(),
                 terms: Arc::new(Terminals::default()),
@@ -536,6 +599,8 @@ pub fn run() {
             archive_cards,
             unarchive_card,
             delete_card,
+            browser_done,
+            browser_front,
             archived_cards,
             card_history,
             start_manager,
