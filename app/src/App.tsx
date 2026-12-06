@@ -585,6 +585,8 @@ export default function App() {
           onBrowserDone={browserDone}
           sendKey={sendKey}
           tokenSet={ov.token_set}
+          manager={manager}
+          lastManagerId={Math.max(0, ...ov.chat.filter((c) => c.from === "manager").map((c) => c.id))}
           chatRev={ov.chat.length ? ov.chat[ov.chat.length - 1].id : 0}
           onChatSent={refresh}
           worker={(() => {
@@ -913,6 +915,79 @@ function ChatItem({ c, showCard }: { c: ChatEntry; showCard: boolean }) {
   );
 }
 
+/** 経過時間（m:ss か h:mm:ss）。 */
+function elapsed(from: string, now: number): string {
+  const t = new Date(from.replace(" ", "T")).getTime();
+  const s = Math.max(0, Math.floor((now - t) / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+/** あなたの最後の発言に、番頭がまだ答えていなければ、その発言。 */
+function unanswered(view: ChatEntry[], lastManagerId: number): ChatEntry | undefined {
+  for (let i = view.length - 1; i >= 0; i--) {
+    if (view[i].from === "master") return view[i].id > lastManagerId ? view[i] : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * あなたの発言に番頭がまだ答えていないあいだ、チャットの一番下に出す吹き出し。
+ * 経過時間と、番頭の今の動き（hook で残した、使っている道具）を出す。まだ受け取っていなければ、そう出す。
+ */
+function ThinkingBubble({ since, manager }: { since: ChatEntry; manager: SessionView | undefined }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const time = elapsed(since.at, now);
+  let head: string;
+  let sub: string | null = null;
+  let busy = true;
+  if (!manager) {
+    // 話しかけると起動するので、ここに来るのは起動できなかったか、止まったとき
+    head = "番頭が動いていません";
+    sub = "上の「manager を起動」で起動するか、もう一度話しかけてください";
+    busy = false;
+  } else if (manager.preparing) {
+    head = "番頭のコンテナを準備しています…";
+    sub = manager.preparing === "waiting" ? "準備が、あなたの入力を待っています（「様子」タブの「画面」から答えてください）" : null;
+  } else if (manager.state === "waiting") {
+    head = "番頭が、あなたの確認を待っています";
+    sub = manager.detail ?? "番頭の「画面」を開いて答えてください";
+    busy = false;
+  } else if (manager.state === "working") {
+    head = "番頭が考えています…";
+    sub = manager.unread > 0 ? `${manager.detail ?? "ほかのことをしています"}（あなたの発言は、そのあと読みます）` : (manager.detail ?? "考えています");
+  } else if (manager.unread > 0) {
+    head = "番頭に届けました（読むのを待っています）";
+  } else {
+    head = "番頭は受け取りましたが、まだ返事をしていません";
+    busy = false;
+  }
+  return (
+    <li className="msg from-them thinking" aria-live="polite">
+      <div className="msg-body">
+        <div className="thinking-head">
+          {busy && (
+            <span className="thinking-dots" aria-hidden>
+              <i />
+              <i />
+              <i />
+            </span>
+          )}
+          <span>{head}</span>
+          <time>{time}</time>
+        </div>
+        {sub && <div className="thinking-sub">{sub}</div>}
+      </div>
+    </li>
+  );
+}
+
 /** チャットの入力欄（フォルダーを添えるボタン付き）。番頭の欄と、カードを開いた画面で使う。 */
 function ChatInput(props: {
   sendKey: SendKey;
@@ -1017,7 +1092,7 @@ function ChatPanel(props: {
   useEffect(() => {
     const el = list.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [last, props.approvals.length, sending, filter]);
+  }, [last, props.approvals.length, sending, filter, props.manager?.state, props.manager?.detail]);
   // カードに絞って見ているあいだは、そのカードの会話を既読にする
   useEffect(() => {
     if (typeof filter === "number") props.onSeen(filter);
@@ -1034,6 +1109,8 @@ function ChatPanel(props: {
   const title = (id: number) => props.cards.find((c) => c.id === id)?.title;
   const pass = (card: number | null) => filter === "all" || (filter === "general" ? card === null : card === filter);
   const shown = props.chat.filter((c) => pass(c.card));
+  const lastManagerId = Math.max(0, ...props.chat.filter((c) => c.from === "manager").map((c) => c.id));
+  const waitingFor = unanswered(shown, lastManagerId);
   const waits = props.browserWaits.filter((w) => pass(w.card));
   const approvals = filter === "all" || filter === "general" ? props.approvals : [];
   const m = props.manager;
@@ -1115,7 +1192,11 @@ function ChatPanel(props: {
             </div>
           </li>
         ))}
-        {sending && <li className="msg from-app muted">送っています…</li>}
+        {sending ? (
+          <li className="msg from-app muted">送っています…</li>
+        ) : (
+          waitingFor && <ThinkingBubble since={waitingFor} manager={props.manager} />
+        )}
       </ol>
       <ChatInput
         sendKey={props.sendKey}
@@ -1485,7 +1566,12 @@ function CardDialog({
   tokenSet,
   chatRev,
   onChatSent,
+  manager,
+  lastManagerId,
 }: {
+  manager?: SessionView;
+  /** 番頭の最後の返事の番号（どのカードの話でも） */
+  lastManagerId: number;
   sendKey: SendKey;
   tokenSet: boolean;
   /** チャットの最後の番号。変わったら、このカードの会話を読み直す */
@@ -1571,7 +1657,15 @@ function CardDialog({
           </div>
         </section>
       )}
-      <CardConversation card={card.id} sendKey={sendKey} tokenSet={tokenSet} rev={chatRev} onSent={onChatSent} />
+      <CardConversation
+        card={card.id}
+        sendKey={sendKey}
+        tokenSet={tokenSet}
+        rev={chatRev}
+        onSent={onChatSent}
+        manager={manager}
+        lastManagerId={lastManagerId}
+      />
       <h4>履歴</h4>
       <ol className="history">
         {(hist ?? []).map(([at, actor, d], i) => (
@@ -1618,7 +1712,15 @@ function CardDialog({
 }
 
 /** カードを開いた画面の、そのカードの会話。ここで書くと、そのカードの話として番頭に届く。 */
-function CardConversation(props: { card: number; sendKey: SendKey; tokenSet: boolean; rev: number; onSent: () => void }) {
+function CardConversation(props: {
+  card: number;
+  sendKey: SendKey;
+  tokenSet: boolean;
+  rev: number;
+  onSent: () => void;
+  manager?: SessionView;
+  lastManagerId: number;
+}) {
   const [items, setItems] = useState<ChatEntry[] | null>(null);
   const list = useRef<HTMLOListElement>(null);
   useEffect(() => {
@@ -1638,6 +1740,10 @@ function CardConversation(props: { card: number; sendKey: SendKey; tokenSet: boo
         {(items ?? []).map((c) => (
           <ChatItem key={c.id} c={c} showCard={false} />
         ))}
+        {(() => {
+          const w = unanswered(items ?? [], props.lastManagerId);
+          return w && <ThinkingBubble since={w} manager={props.manager} />;
+        })()}
       </ol>
       <ChatInput
         sendKey={props.sendKey}

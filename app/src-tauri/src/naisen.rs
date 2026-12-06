@@ -195,7 +195,10 @@ pub mod fake {
             !self.busy.lock().unwrap().contains(&number)
         }
         fn start(&self, number: u16, dir: &Path, _: &Path) -> Result<Box<dyn RunningLine>> {
-            self.started.lock().unwrap().push((number, dir.to_path_buf()));
+            self.started
+                .lock()
+                .unwrap()
+                .push((number, dir.to_path_buf()));
             Ok(Box::new(FakeLine {
                 number,
                 stopped: self.stopped.clone(),
@@ -230,6 +233,10 @@ mod tests {
         assert!(!line.alive());
         std::thread::sleep(Duration::from_millis(500));
         assert!(SystemLines.free(n));
-        assert!(SystemLines.start(n, &d.path().join("no"), &d.path().join("l")).is_err());
+        assert!(
+            SystemLines
+                .start(n, &d.path().join("no"), &d.path().join("l"))
+                .is_err()
+        );
     }
 }

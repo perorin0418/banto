@@ -50,11 +50,18 @@ fn call_with_timeout(env: &Env, name: &str, timeout: Duration) -> Result<String>
         _ => bail!("道具 {name} はありません"),
     };
     let id = banto_core::message::new_id();
-    env.sbox.put_line_request(&LineRequest { id: id.clone(), action })?;
+    env.sbox.put_line_request(&LineRequest {
+        id: id.clone(),
+        action,
+    })?;
     let t0 = Instant::now();
     loop {
         if let Some(r) = env.sbox.take_line_reply(&id)? {
-            return if r.ok { Ok(r.text) } else { Err(anyhow!(r.text)) };
+            return if r.ok {
+                Ok(r.text)
+            } else {
+                Err(anyhow!(r.text))
+            };
         }
         if t0.elapsed() > timeout {
             bail!(
@@ -91,7 +98,12 @@ mod tests {
     #[test]
     fn needs_permission() {
         let (_d, e) = env(false);
-        assert!(call(&e, "host_line_open").unwrap_err().to_string().contains("使えません"));
+        assert!(
+            call(&e, "host_line_open")
+                .unwrap_err()
+                .to_string()
+                .contains("使えません")
+        );
     }
 
     #[test]
@@ -102,8 +114,12 @@ mod tests {
             for _ in 0..100 {
                 if let Some(r) = sbox.take_line_requests().unwrap().pop() {
                     assert_eq!(r.action, LineAction::Open);
-                    sbox.put_line_reply(&LineReply { id: r.id, ok: true, text: "内線 21".into() })
-                        .unwrap();
+                    sbox.put_line_reply(&LineReply {
+                        id: r.id,
+                        ok: true,
+                        text: "内線 21".into(),
+                    })
+                    .unwrap();
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));

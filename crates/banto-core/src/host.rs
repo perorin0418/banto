@@ -123,13 +123,26 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let sbox = SessionBox::new(d.path().join("worker-1"));
         sbox.create().unwrap();
-        sbox.put_line_request(&LineRequest { id: "1".into(), action: LineAction::Open })
-            .unwrap();
+        sbox.put_line_request(&LineRequest {
+            id: "1".into(),
+            action: LineAction::Open,
+        })
+        .unwrap();
         let reqs = sbox.take_line_requests().unwrap();
-        assert_eq!(reqs, vec![LineRequest { id: "1".into(), action: LineAction::Open }]);
+        assert_eq!(
+            reqs,
+            vec![LineRequest {
+                id: "1".into(),
+                action: LineAction::Open
+            }]
+        );
         assert!(sbox.take_line_requests().unwrap().is_empty());
-        sbox.put_line_reply(&LineReply { id: "1".into(), ok: true, text: "21".into() })
-            .unwrap();
+        sbox.put_line_reply(&LineReply {
+            id: "1".into(),
+            ok: true,
+            text: "21".into(),
+        })
+        .unwrap();
         assert_eq!(sbox.take_line_reply("1").unwrap().unwrap().text, "21");
         assert!(sbox.take_line_reply("1").unwrap().is_none());
         clear_host_dir(&sbox);

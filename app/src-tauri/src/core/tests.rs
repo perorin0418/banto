@@ -389,6 +389,49 @@ fn over_limit_goes_to_human_and_approve() {
 }
 
 #[test]
+fn replaced_start_approval_is_dropped() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("資料づくり", "").unwrap();
+    let other = t.core.create_card("別の作業", "").unwrap();
+    // 範囲外の作業ディレクトリで頼んで、承認待ちになる（別のカードの承認待ちも1つ作る）
+    for (name, c) in [("worker-1", card), ("worker-9", other)] {
+        let mut m = t.start_req(name, Some(c));
+        if let Some(Request::StartWorker { workdir, .. }) = &mut m.request {
+            *workdir = "/etc".into();
+        }
+        t.send("manager", m);
+    }
+    t.core.tick();
+    assert_eq!(t.core.overview().unwrap().approvals.len(), 2);
+
+    // 正しい作業ディレクトリで頼み直して起動したら、そのカードの承認待ちは消える
+    t.send("manager", t.start_req("worker-2", Some(card)));
+    t.core.tick();
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.contains("start c-banto-dev worker-2"))
+    );
+    let ov = t.core.overview().unwrap();
+    assert_eq!(ov.approvals.len(), 1);
+    assert_eq!(ov.approvals[0].card, Some(other));
+    let c = ov.cards.iter().find(|c| c.id == card).unwrap();
+    assert_eq!(c.column, Column::Working);
+    // 取り下げたことは、そのカードの会話と manager に知らせる
+    let said = "worker-1 の起動の承認待ちは、worker-2 が起動したので取り下げました";
+    assert!(t.inbox_bodies("manager").iter().any(|b| b.contains(said)));
+    assert!(
+        t.core
+            .card_chat(card)
+            .unwrap()
+            .iter()
+            .any(|e| e.text.contains(said))
+    );
+}
+
+#[test]
 fn outside_rules_is_not_started_and_reject() {
     let t = setup("");
     t.core.start_manager().unwrap();
@@ -1018,7 +1061,9 @@ fn folders_written_in_chat_are_shared() {
             .any(|x| x.starts_with("start ") && x.contains("worker-1"))
     );
     // データディレクトリに重なるものは見せず、チャットで知らせる（発言は届ける）
-    t.core.chat_send(&format!("{data} を見て"), &[], None).unwrap();
+    t.core
+        .chat_send(&format!("{data} を見て"), &[], None)
+        .unwrap();
     let chat = t.core.overview().unwrap().chat;
     assert!(
         chat.iter()
@@ -1305,7 +1350,11 @@ fn extra_dirs_shared_in_chat() {
     // データディレクトリに重なるフォルダーは見せられない
     let data = t.core.paths.data.display().to_string();
     assert!(t.core.chat_send("見て", &[data], None).is_err());
-    assert!(t.core.chat_send("見て", &["/no/such".into()], None).is_err());
+    assert!(
+        t.core
+            .chat_send("見て", &["/no/such".into()], None)
+            .is_err()
+    );
     // チャットで B を見せる
     t.core
         .chat_send("A を直して。B も参考に", std::slice::from_ref(&b), None)
@@ -2296,7 +2345,9 @@ fn chat_per_card() {
     let t = setup("");
     let card = t.core.create_card("資料作成", "").unwrap();
     // カードを開いた画面から書くと、そのカードの話として残り、manager にもカード番号付きで届く
-    t.core.chat_send("表は横向きにして", &[], Some(card)).unwrap();
+    t.core
+        .chat_send("表は横向きにして", &[], Some(card))
+        .unwrap();
     let inbox = t.sbox("manager").list_inbox().unwrap();
     let m = inbox
         .iter()
@@ -2304,12 +2355,9 @@ fn chat_per_card() {
         .find(|m| m.from == MASTER)
         .unwrap();
     assert_eq!(m.card, Some(card));
-    assert!(
-        m.body
-            .as_deref()
-            .unwrap()
-            .starts_with(&format!("（カード #{card} についての発言）\n表は横向きにして"))
-    );
+    assert!(m.body.as_deref().unwrap().starts_with(&format!(
+        "（カード #{card} についての発言）\n表は横向きにして"
+    )));
     // 無いカードには書けない
     assert!(t.core.chat_send("x", &[], Some(9999)).is_err());
     // manager の返事も、カード番号が付いていればそのカードの話。無いカードの番号なら全体の話
@@ -2379,14 +2427,21 @@ fn host_line_opens_naisen_for_worker() {
     let mcp = fs::read_to_string(sbox.root().join("mcp.json")).unwrap();
     assert!(mcp.contains("BANTO_HOST"), "{mcp}");
     let ask = |id: &str, action: LineAction| -> LineReply {
-        sbox.put_line_request(&LineRequest { id: id.into(), action }).unwrap();
+        sbox.put_line_request(&LineRequest {
+            id: id.into(),
+            action,
+        })
+        .unwrap();
         t.core.tick();
         sbox.take_line_reply(id).unwrap().expect("返事が来ない")
     };
     let r = ask("01", LineAction::Open);
     assert!(r.ok, "{}", r.text);
     assert!(r.text.contains("naisen call 22"), "{}", r.text);
-    assert_eq!(*fl.started.lock().unwrap(), vec![(22, PathBuf::from(&t.workdir))]);
+    assert_eq!(
+        *fl.started.lock().unwrap(),
+        vec![(22, PathBuf::from(&t.workdir))]
+    );
     // もう開いていれば同じ番号（起動し直さない）
     let r = ask("02", LineAction::Open);
     assert!(r.text.contains("内線 22"));
@@ -2439,4 +2494,35 @@ fn host_line_not_given_without_permission() {
     let r = sbox.take_line_reply("01").unwrap().unwrap();
     assert!(!r.ok);
     assert!(r.text.contains("使えません"));
+}
+
+#[test]
+fn manager_activity_is_shown() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    t.core.tick();
+    let sbox = t.sbox("manager");
+    // 使っている道具を残すため、PreToolUse の hook も登録する
+    let settings = fs::read_to_string(sbox.root().join("settings.json")).unwrap();
+    assert!(settings.contains("PreToolUse"), "{settings}");
+    sbox.write_status(&Status::now(
+        State::Working,
+        Some("かんばんを読んでいます".into()),
+    ))
+    .unwrap();
+    assert!(t.core.tick().changed);
+    // 状態が同じでも、動きが変われば描き直す
+    sbox.write_status(&Status::now(
+        State::Working,
+        Some("worker-1 にメッセージを送っています".into()),
+    ))
+    .unwrap();
+    assert!(t.core.tick().changed);
+    assert!(!t.core.tick().changed);
+    let ov = t.core.overview().unwrap();
+    let m = ov.sessions.iter().find(|s| s.name == "manager").unwrap();
+    assert_eq!(
+        m.detail.as_deref(),
+        Some("worker-1 にメッセージを送っています")
+    );
 }

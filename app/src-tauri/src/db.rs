@@ -450,6 +450,20 @@ impl Db {
         Ok(a)
     }
 
+    /// カードに付いた、ワーカーの起動の承認待ちを消して返す（代わりのワーカーが、そのカードで起動したとき）。
+    pub fn drop_start_approvals(&self, card: i64) -> Result<Vec<Approval>> {
+        let gone: Vec<Approval> = self
+            .approvals()?
+            .into_iter()
+            .filter(|a| a.card == Some(card) && matches!(a.request, Request::StartWorker { .. }))
+            .collect();
+        for a in &gone {
+            self.conn
+                .execute("DELETE FROM approvals WHERE id = ?1", [a.id])?;
+        }
+        Ok(gone)
+    }
+
     // ---- 人が見せてよいとしたフォルダー ----
 
     pub fn add_grant(&self, path: &str) -> Result<()> {

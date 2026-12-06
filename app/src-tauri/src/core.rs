@@ -18,8 +18,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::browser::{BrowserHost, NoBrowser};
-use crate::naisen::{LineHost, NoLines, RunningLine};
 use crate::db::{Approval, Card, ChatEntry, Db, LogEntry, SessionRow};
+use crate::naisen::{LineHost, NoLines, RunningLine};
 use crate::prep::Prep;
 use crate::runtime::{ContainerSpec, Mount, Runtime, container_path, same_path};
 use banto_core::browser::{BrowserOp, BrowserReply};
@@ -351,6 +351,8 @@ fn set_card(
 #[derive(Default)]
 struct Mem {
     last_state: HashMap<String, State>,
+    /// セッションごとの、最後に見た状態の補足（使っている道具など）。変わったら画面を描き直す
+    last_detail: HashMap<String, Option<String>>,
     /// セッションごとの、最後に知らせた時刻と、そのときの最も古い未読の番号と回数
     nudges: HashMap<String, (DateTime<Local>, String, u32)>,
     last_patrol: Option<DateTime<Local>>,
@@ -770,6 +772,7 @@ impl Core {
                         None,
                         APP_NAME,
                     )?;
+                    self.drop_replaced_approvals(db, c, name)?;
                 }
                 if let Some(r) = requester {
                     let m = l.model.as_deref().unwrap_or("既定");
@@ -1603,6 +1606,10 @@ impl Core {
         let Some(st) = SessionBox::new(&s.box_dir).read_status()? else {
             return Ok(());
         };
+        if mem.last_detail.get(&s.name) != Some(&st.detail) {
+            mem.last_detail.insert(s.name.clone(), st.detail.clone());
+            rep.changed = true;
+        }
         let prev = mem.last_state.insert(s.name.clone(), st.state);
         if prev == Some(st.state) {
             return Ok(());
@@ -1989,6 +1996,25 @@ impl Core {
                     )?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// ワーカーがカードで起動したら、そのカードに残っている起動の承認待ちは用が済んだので消す
+    /// （例: 範囲外の作業ディレクトリで頼んで承認待ちになった後、正しい作業ディレクトリで頼み直して起動した）。
+    /// 消したことは、チャット（そのカードの会話）と、依頼した人に知らせる。
+    fn drop_replaced_approvals(&self, db: &Db, card: i64, started: &str) -> Result<()> {
+        for a in db.drop_start_approvals(card)? {
+            let Request::StartWorker { name, .. } = &a.request else {
+                continue;
+            };
+            let text = format!(
+                "カード #{card} の {name} の起動の承認待ちは、{started} が起動したので取り下げました（{}）",
+                a.reason
+            );
+            db.log(&text)?;
+            db.add_chat_on(APP_NAME, &text, Some(card))?;
+            self.notice(db, &a.from, &text, Some(card))?;
         }
         Ok(())
     }
@@ -3363,6 +3389,7 @@ fn write_session_files(
     for ev in [
         "SessionStart",
         "UserPromptSubmit",
+        "PreToolUse",
         "PostToolUse",
         "Stop",
         "Notification",
