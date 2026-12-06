@@ -79,7 +79,7 @@ cargo build --release -p banto --features tauri/custom-protocol
 ```
 
 exe は `%TEMP%\banto-target-win\release\banto.exe` にできる。`banto.exe` と同じフォルダーに Linux 用の `banto-agent` を置く。banto は、環境変数 `BANTO_AGENT_BIN` → exe と同じフォルダー → 同梱のリソース、の順に探す。
-データディレクトリは既定で `%APPDATA%\banto`。トークンが無いと、起動したときに「設定」の画面が開く。作業種別（名前・koya のプロファイル・作業ディレクトリ・確認なしで動かすか）と、Claude Code のトークンを入れて保存する（規則ファイルの `workers` と、データディレクトリの `claude-token` に書かれる）。後から変えるときは、右上の「設定」から開く。作業種別のプロファイルが koya に無ければ、banto が作る。manager の作業ディレクトリは、データディレクトリの `manager-workdir`（空のフォルダー）を自動で使う。
+データディレクトリは既定で `%APPDATA%\banto`。トークンが無いと、起動したときに「設定」の画面が開く。作業種別（名前・koya のプロファイル・作業ディレクトリ・確認なしで動かすか）と、Claude Code のトークンを入れて保存する（規則ファイルの `workers` と、データディレクトリの `claude-token` に書かれる）。後から変えるときは、右上の「設定」から開く。作業種別のプロファイルが koya に無ければ、banto が作る。プロファイルは既定で全作業種別に共通の `banto-worker`（永続ホーム `~/.claude` が1つなので、そこに入れたスキルや設定が全ワーカーに効く）。特別なソフトが要る作業種別だけ、専用のプロファイルを選ぶ。manager の作業ディレクトリは、データディレクトリの `manager-workdir`（空のフォルダー）を自動で使う。
 
 ## 自動アップデートとリリース
 

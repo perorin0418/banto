@@ -75,6 +75,11 @@ impl Column {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     StartWorker {
+        /// 作業種別の名前。あれば、その作業種別で起動する（プロファイルは作業種別のものを使う）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_type: Option<String>,
+        /// プロファイル。作業種別の名前があれば使わない（古い manager のために残す）
+        #[serde(default)]
         profile: String,
         workdir: String,
         name: String,
@@ -133,7 +138,7 @@ pub enum Request {
     /// 設定の変更（設定の画面でできることを、チャットからも頼めるようにする）。必ず人の承認を経る。
     /// トークンだけは扱わない（秘密の値をチャットや受け取り箱に通さないため）。
     ChangeSettings {
-        /// 作業種別の変更か追加（名前で指す。無い名前なら追加で、profile と workdirs が要る）
+        /// 作業種別の変更か追加（名前で指す。無い名前なら追加で、workdirs が要る。profile が無ければ共通のもの）
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         work_types: Vec<WorkTypePatch>,
         /// 消す作業種別の名前
@@ -258,6 +263,7 @@ mod tests {
         let m = Message::request(
             "manager",
             Request::StartWorker {
+                work_type: None,
                 profile: "banto-dev".into(),
                 workdir: "/w".into(),
                 name: "worker-1".into(),

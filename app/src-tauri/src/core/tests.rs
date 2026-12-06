@@ -214,6 +214,7 @@ impl T {
         Message::request(
             "manager",
             Request::StartWorker {
+                work_type: None,
                 profile: "banto-dev".into(),
                 workdir: self.workdir.clone(),
                 name: name.into(),
@@ -1253,6 +1254,11 @@ fn profile_change_needs_approval() {
         ("banto-unknown", new),
         ("banto-dev", "FROM fedora\n"),
         ("banto-dev", "# x\nRUN true\nFROM localhost/koya/claude\n"),
+        // 最後の段（できあがるイメージ）が koya/claude でない
+        (
+            "banto-dev",
+            "FROM localhost/koya/claude AS base\nFROM fedora\nCOPY --from=base / /\n",
+        ),
         ("banto-dev", new),
     ] {
         t.send("manager", req(p, text));
@@ -2525,4 +2531,155 @@ fn manager_activity_is_shown() {
         m.detail.as_deref(),
         Some("worker-1 にメッセージを送っています")
     );
+}
+
+#[test]
+fn work_types_share_profile_and_start_by_name() {
+    let t = setup("");
+    // 2つの作業種別が、共通のプロファイルと同じ作業ディレクトリを使う（内線の許しだけ違う）
+    let rules = fs::read_to_string(t.core.paths.rules()).unwrap().replace(
+        "  - { profile: banto-dev,",
+        &format!(
+            "  - {{ name: 資料, profile: banto-worker, workdirs: ['{w}'] }}\n  - {{ name: Windows作業, profile: banto-worker, workdirs: ['{w}'], host_exec: true }}\n  - {{ profile: banto-dev,",
+            w = t.workdir
+        ),
+    );
+    fs::write(t.core.paths.rules(), rules).unwrap();
+    t.core.start_manager().unwrap();
+
+    // 名前が無いと、どちらの作業種別か決められないので、主人の判断に回る
+    let mut m = t.start_req("worker-1", None);
+    if let Some(Request::StartWorker { profile, .. }) = &mut m.request {
+        *profile = "banto-worker".into();
+    }
+    t.send("manager", m);
+    t.core.tick();
+    let ov = t.core.overview().unwrap();
+    assert_eq!(ov.approvals.len(), 1);
+    assert!(
+        ov.approvals[0].reason.contains("資料・Windows作業"),
+        "{}",
+        ov.approvals[0].reason
+    );
+    t.core
+        .reject(ov.approvals[0].id, "名前で頼み直して")
+        .unwrap();
+
+    // 名前で頼めば、その作業種別で起動する（プロファイルは作業種別のもの。依頼のプロファイルは使わない）
+    let mut m = t.start_req("worker-2", None);
+    if let Some(Request::StartWorker {
+        work_type, profile, ..
+    }) = &mut m.request
+    {
+        *work_type = Some("Windows作業".into());
+        *profile = String::new();
+    }
+    t.send("manager", m);
+    t.core.tick();
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("start c-banto-worker worker-2")),
+        "{:?}",
+        t.fake.calls()
+    );
+    let mcp = fs::read_to_string(t.sbox("worker-2").root().join("mcp.json")).unwrap();
+    assert!(mcp.contains("BANTO_HOST"), "{mcp}");
+    let g = t.core.inner.lock().unwrap();
+    let s = g.0.session("worker-2").unwrap().unwrap();
+    assert_eq!(s.work_type.as_deref(), Some("Windows作業"));
+}
+
+#[test]
+fn shared_profile_change_warns_all_users() {
+    let t = setup("");
+    let rules = fs::read_to_string(t.core.paths.rules()).unwrap().replace(
+        "  - { profile: banto-dev,",
+        &format!(
+            "  - {{ name: 資料, profile: banto-worker, workdirs: ['{w}'] }}\n  - {{ name: 調査, profile: banto-worker, workdirs: ['{w}'] }}\n  - {{ profile: banto-dev,",
+            w = t.workdir
+        ),
+    );
+    fs::write(t.core.paths.rules(), rules).unwrap();
+    t.core.start_manager().unwrap();
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::ChangeProfile {
+                profile: "banto-worker".into(),
+                dockerfile: "FROM localhost/koya/claude\nRUN dnf install -y python3\n".into(),
+                reason: None,
+            },
+        ),
+    );
+    t.core.tick();
+    let ov = t.core.overview().unwrap();
+    assert_eq!(ov.approvals.len(), 1);
+    assert!(
+        ov.chat
+            .iter()
+            .any(|c| c.text.contains("資料・調査 の作業種別が使っています")),
+        "{:?}",
+        ov.chat.iter().map(|c| &c.text).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn multi_stage_dockerfile_is_accepted() {
+    // 途中の段から取り込み、最後の段が koya/claude なら書き換えを頼める（mycc と同じ中身の banto-worker）
+    let t = setup("");
+    let rules = fs::read_to_string(t.core.paths.rules()).unwrap().replace(
+        "  - { profile: banto-dev,",
+        &format!(
+            "  - {{ name: 資料, profile: banto-worker, workdirs: ['{w}'] }}\n  - {{ profile: banto-dev,",
+            w = t.workdir
+        ),
+    );
+    fs::write(t.core.paths.rules(), rules).unwrap();
+    t.core.start_manager().unwrap();
+    let text = include_str!("../../../../profiles/banto-worker/Dockerfile").replace(
+        "LABEL banto.profile",
+        "RUN dnf install -y jq && dnf clean all\nLABEL banto.profile",
+    );
+    t.send(
+        "manager",
+        Message::request(
+            "manager",
+            Request::ChangeProfile {
+                profile: "banto-worker".into(),
+                dockerfile: text,
+                reason: None,
+            },
+        ),
+    );
+    t.core.tick();
+    assert_eq!(t.core.overview().unwrap().approvals.len(), 1);
+}
+
+#[test]
+fn browser_profile_is_shared_and_adopts_newest() {
+    let t = setup("");
+    let paths = &t.core.paths;
+    let shared = paths.browser_profile();
+    // 起動したときに、作業種別ごとのプロファイルのうち、最後に使ったものを共通のものにする
+    let browser = shared.parent().unwrap().to_path_buf();
+    let _ = fs::remove_dir_all(&shared);
+    let (old, new) = (browser.join("aaaaaaaa"), browser.join("bbbbbbbb"));
+    fs::create_dir_all(old.join("Default")).unwrap();
+    fs::write(old.join("Default/Cookies"), "古い").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::create_dir_all(new.join("Default")).unwrap();
+    fs::write(new.join("Default/Cookies"), "新しい").unwrap();
+    assert_eq!(paths.adopt_browser_profile(), Some(new.clone()));
+    assert_eq!(
+        fs::read_to_string(shared.join("Default/Cookies")).unwrap(),
+        "新しい"
+    );
+    // 古いほうは残す。共通のものがあれば、もう何もしない
+    assert!(old.is_dir());
+    assert_eq!(paths.adopt_browser_profile(), None);
+    // 作業種別に関係なく同じ場所
+    assert!(shared.ends_with("browser/shared"));
 }

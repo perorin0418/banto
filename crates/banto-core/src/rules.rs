@@ -95,6 +95,10 @@ pub struct ManagerRule {
     pub model: Option<String>,
 }
 
+/// 全作業種別で共通に使うワーカーのプロファイル。永続ホーム（~/.claude）が1つなので、スキルや設定が全ワーカーに効く。
+/// 特別なソフトが要る作業種別だけ、専用のプロファイルを選ぶ。
+pub const SHARED_PROFILE: &str = "banto-worker";
+
 fn default_manager_profile() -> String {
     "banto-manager".into()
 }
@@ -206,6 +210,48 @@ impl Rules {
         t
     }
 
+    /// 起動に使う作業種別を探す。名前があれば名前で探し、作業ディレクトリがその作業種別のものか確かめる。
+    /// 名前が無ければ、プロファイルと作業ディレクトリで探す。いくつもの作業種別が同じプロファイルと
+    /// 作業ディレクトリを使っていると、どれか決められないので断る（覚え書きや許しが作業種別ごとに違うため）。
+    pub fn find_worker(
+        &self,
+        work_type: Option<&str>,
+        profile: &str,
+        workdir: &str,
+    ) -> Result<&WorkerRule, Denied> {
+        if let Some(t) = work_type.map(str::trim).filter(|t| !t.is_empty()) {
+            let w = self
+                .workers
+                .iter()
+                .find(|w| w.name.as_deref() == Some(t))
+                .ok_or_else(|| Denied(format!("作業種別「{t}」は無い")))?;
+            if !w.workdirs.iter().any(|d| same_path(d, workdir)) {
+                return Err(Denied(format!(
+                    "作業ディレクトリ {workdir} は、作業種別「{t}」のものではない"
+                )));
+            }
+            return Ok(w);
+        }
+        let found: Vec<&WorkerRule> = self
+            .workers
+            .iter()
+            .filter(|w| w.profile == profile && w.workdirs.iter().any(|d| same_path(d, workdir)))
+            .collect();
+        match found.as_slice() {
+            [] => Err(Denied(format!(
+                "プロファイル {profile} と作業ディレクトリ {workdir} の組み合わせは許されていない"
+            ))),
+            [w] => Ok(w),
+            many => Err(Denied(format!(
+                "プロファイル {profile} と作業ディレクトリ {workdir} を使う作業種別が複数ある（{}）。作業種別の名前（work_type）を指定する",
+                many.iter()
+                    .filter_map(|w| w.name.as_deref())
+                    .collect::<Vec<_>>()
+                    .join("・")
+            ))),
+        }
+    }
+
     /// `from` から `to` へ配ってよいか。
     pub fn route_allowed(&self, from: &str, to: &str) -> bool {
         self.routes
@@ -223,20 +269,26 @@ impl Rules {
         running: usize,
         started_today: usize,
     ) -> Result<&WorkerRule, Denied> {
+        self.check_start_as(None, profile, workdir, name, running, started_today)
+    }
+
+    /// [`Rules::check_start`] に、作業種別の名前を添えたもの。名前があれば、その作業種別で確かめる
+    /// （プロファイルは作業種別のものを使うので、`profile` は見ない）。
+    pub fn check_start_as(
+        &self,
+        work_type: Option<&str>,
+        profile: &str,
+        workdir: &str,
+        name: &str,
+        running: usize,
+        started_today: usize,
+    ) -> Result<&WorkerRule, Denied> {
         if !valid_name(name) || !name.starts_with("worker-") {
             return Err(Denied(format!(
                 "ワーカーの名前は worker- で始まる英数字とハイフンにする（{name}）"
             )));
         }
-        let rule = self
-            .workers
-            .iter()
-            .find(|w| w.profile == profile && w.workdirs.iter().any(|d| same_path(d, workdir)))
-            .ok_or_else(|| {
-                Denied(format!(
-                    "プロファイル {profile} と作業ディレクトリ {workdir} の組み合わせは許されていない"
-                ))
-            })?;
+        let rule = self.find_worker(work_type, profile, workdir)?;
         if running >= self.limits.max_workers {
             return Err(Denied(format!(
                 "同時に動かすワーカーの上限（{}）に達している",
@@ -364,6 +416,41 @@ workers:
         assert!(
             r.check_start("banto-dev", "D:\\work\\banto", "worker-1;rm", 0, 0)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn start_by_work_type_name() {
+        let mut r = rules();
+        r.workers[0].name = Some("開発".into());
+        let mut other = r.workers[0].clone();
+        other.name = Some("資料".into());
+        other.host_exec = true;
+        r.workers.push(other);
+        // 同じプロファイルと作業ディレクトリの作業種別が2つあると、名前が無ければ決められない
+        let e = r
+            .check_start("banto-dev", "D:\\work\\banto", "worker-1", 0, 0)
+            .unwrap_err();
+        assert!(e.0.contains("開発・資料"), "{}", e.0);
+        // 名前があれば、その作業種別（プロファイルは作業種別のもの）
+        let w = r
+            .check_start_as(Some("資料"), "", "D:\\work\\banto", "worker-1", 0, 0)
+            .unwrap();
+        assert!(w.host_exec);
+        assert!(
+            r.check_start_as(Some("資料"), "", "D:\\other", "worker-1", 0, 0)
+                .is_err()
+        );
+        assert!(
+            r.check_start_as(
+                Some("無い"),
+                "banto-dev",
+                "D:\\work\\banto",
+                "worker-1",
+                0,
+                0
+            )
+            .is_err()
         );
     }
 

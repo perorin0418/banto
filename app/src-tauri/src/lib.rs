@@ -454,6 +454,10 @@ const PROFILES: &[(&str, &str)] = &[
         include_str!("../../../profiles/banto-manager/Dockerfile"),
     ),
     (
+        "banto-worker",
+        include_str!("../../../profiles/banto-worker/Dockerfile"),
+    ),
+    (
         "banto-dev",
         include_str!("../../../profiles/banto-dev/Dockerfile"),
     ),

@@ -50,7 +50,7 @@ pub(super) struct PlannedSettings {
     max_workers: usize,
     max_starts_per_day: usize,
     patrol_minutes: u64,
-    /// 名前を変える作業種別（前・後）。覚え書きとブラウザーのプロファイルを移す
+    /// 名前を変える作業種別（前・後）。覚え書きを移す
     renames: Vec<(String, String)>,
     /// 人に見せる、変わるところ
     pub description: String,
@@ -197,15 +197,14 @@ impl Core {
             let mut w = match &before {
                 Some(w) => w.clone(),
                 None => {
+                    // プロファイルが無ければ、共通のもの
                     let profile = patch
                         .profile
                         .clone()
                         .filter(|x| !x.trim().is_empty())
-                        .with_context(|| {
-                            format!("作業種別「{name}」はまだ無いので、足すなら profile と workdirs を指定してください")
-                        })?;
+                        .unwrap_or_else(|| SHARED_PROFILE.to_string());
                     let workdirs = patch.workdirs.clone().filter(|x| !x.is_empty()).with_context(|| {
-                        format!("作業種別「{name}」はまだ無いので、足すなら profile と workdirs を指定してください")
+                        format!("作業種別「{name}」はまだ無いので、足すなら workdirs を指定してください")
                     })?;
                     WorkType {
                         name: name.to_string(),
@@ -338,19 +337,11 @@ impl Core {
 
     /// 確かめた設定の変更を書く（人が承認したとき）。
     pub(super) fn apply_settings(&self, db: &Db, p: PlannedSettings) -> Result<()> {
-        // 名前を変えた作業種別は、覚え書きとブラウザーのプロファイル（ログインの状態）を新しい名前に移す
+        // 名前を変えた作業種別は、覚え書きを新しい名前に移す（ブラウザーのプロファイルは全作業種別で1つなので、移さない）
         for (old, new) in &p.renames {
             let (from, to) = (self.paths.memory(old), self.paths.memory(new));
             if from.is_file() && !to.exists() {
                 fs::rename(&from, &to)?;
-            }
-            let (from, to) = (
-                self.paths.browser_profile(old),
-                self.paths.browser_profile(new),
-            );
-            if from.is_dir() && !to.exists() {
-                // Chrome が開いたままだと移せない。そのときはログインし直す
-                let _ = fs::rename(&from, &to);
             }
         }
         self.save_setup_inner(db, p.input)?;

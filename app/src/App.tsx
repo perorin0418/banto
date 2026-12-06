@@ -1212,7 +1212,9 @@ function ChatPanel(props: {
   );
 }
 
-const NEW_TYPE: WorkType = { name: "", profile: "banto-dev", workdirs: [""], skip_permissions: true, model: null, memory: null, browser_sites: [], host_exec: false };
+/** 全作業種別で共通に使うワーカーのプロファイル（永続ホームが1つなので、スキルや設定を共有する） */
+const SHARED_PROFILE = "banto-worker";
+const NEW_TYPE: WorkType = { name: "", profile: SHARED_PROFILE, workdirs: [""], skip_permissions: true, model: null, memory: null, browser_sites: [], host_exec: false };
 
 /** モデルの候補（入力欄の list に使う）。 */
 function ModelList() {
@@ -1316,7 +1318,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
                     <li key={i}>
                       <button className={i === sel ? "on" : ""} onClick={() => setSel(i)}>
                         <span className="wt-list-name">{x.name.trim() || "（名前なし）"}</span>
-                        <span className="wt-list-sub">{x.profile}</span>
+                        <span className="wt-list-sub">{x.profile === SHARED_PROFILE ? "共通のプロファイル" : `専用: ${x.profile}`}</span>
                       </button>
                     </li>
                   ))}
@@ -1334,10 +1336,39 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
                       <span>名前</span>
                       <input value={t.name} placeholder="例: 開発、資料作成" onChange={(e) => update(sel, (x) => ({ ...x, name: e.target.value }))} />
                     </label>
-                    <label className="field">
-                      <span>koya のプロファイル（永続ホーム ~/.claude が分かれます。無ければ作ります）</span>
-                      <input value={t.profile} onChange={(e) => update(sel, (x) => ({ ...x, profile: e.target.value }))} />
-                    </label>
+                    <div className="field">
+                      <span>koya のプロファイル</span>
+                      <label className="check">
+                        <input
+                          type="radio"
+                          name="wt-profile"
+                          checked={t.profile === SHARED_PROFILE}
+                          onChange={() => update(sel, (x) => ({ ...x, profile: SHARED_PROFILE }))}
+                        />
+                        共通（{SHARED_PROFILE}）
+                      </label>
+                      <label className="check">
+                        <input
+                          type="radio"
+                          name="wt-profile"
+                          checked={t.profile !== SHARED_PROFILE}
+                          onChange={() => update(sel, (x) => ({ ...x, profile: x.profile === SHARED_PROFILE ? "" : x.profile }))}
+                        />
+                        この作業種別の専用
+                      </label>
+                      {t.profile !== SHARED_PROFILE && (
+                        <input
+                          value={t.profile}
+                          placeholder="例: banto-docs（英数字とハイフン）"
+                          onChange={(e) => update(sel, (x) => ({ ...x, profile: e.target.value }))}
+                        />
+                      )}
+                      <small className="muted field-note">
+                        {t.profile === SHARED_PROFILE
+                          ? "全作業種別で1つの永続ホーム（~/.claude）を使います。そこに入れたスキル・プラグイン・設定は、全ワーカーに効きます。"
+                          : "永続ホーム（~/.claude）が分かれるので、スキルや設定は共通のものと別になります。特別なソフトを Dockerfile に足すときに選びます。無ければ作ります。"}
+                      </small>
+                    </div>
                     <div className="field">
                       <span>作業ディレクトリ（ワークツリーが並ぶフォルダーなど）</span>
                       {t.workdirs.map((d, k) => (
@@ -1382,7 +1413,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
                         onChange={(e) => update(sel, (x) => ({ ...x, browser_sites: e.target.value.split("\n") }))}
                       />
                       <small className="muted">
-                        ワーカーは、banto がホストで開く Chrome（この作業種別専用のプロファイル）を、ここに書いたサイトだけ操作できます。ログインなど人の操作が要る画面では、ワーカーが人に任せ、カードが「あなた待ち」になります。
+                        ワーカーは、banto がホストで開く Chrome（banto 専用のプロファイル。全作業種別で1つなので、ログインの状態は作業種別をまたいで使えます）を、ここに書いたサイトだけ操作できます。ログインなど人の操作が要る画面では、ワーカーが人に任せ、カードが「あなた待ち」になります。
                       </small>
                     </label>
                     <label className="check">

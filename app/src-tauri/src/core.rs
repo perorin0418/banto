@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use banto_core::mailbox::write_json_atomic;
-use banto_core::rules::{Denied, valid_model, valid_name};
+use banto_core::rules::{Denied, SHARED_PROFILE, valid_model, valid_name};
 use banto_core::{
     APP_NAME, Column, Kind, MASTER, Message, Request, Rules, SessionBox, State, Status,
 };
@@ -147,9 +147,31 @@ impl Paths {
     pub fn spaces(&self) -> PathBuf {
         self.data.join("spaces")
     }
-    /// 作業種別ごとの、ホストのブラウザーのプロファイル（ログインの状態を作業種別ごとに分ける）。
-    pub fn browser_profile(&self, work_type: &str) -> PathBuf {
-        self.data.join("browser").join(short_hash(work_type))
+    /// ホストのブラウザーのプロファイル。全作業種別で1つ（ログインの状態を、作業種別を変えても引き継ぐ）。
+    /// ワーカーごとのタブで分ける。
+    pub fn browser_profile(&self) -> PathBuf {
+        self.data.join("browser").join(SHARED_BROWSER)
+    }
+
+    /// 作業種別ごとに分けていたころのブラウザーのプロファイル（`browser/<作業種別のハッシュ>`）から、
+    /// 最後に使ったもの（中のファイルがいちばん新しいもの）を、共通のプロファイルにする。
+    /// 共通のプロファイルがすでにあれば何もしない。ほかの古いプロファイルは消さずに残す。
+    /// Chrome が開いたままで移せないときは、空の共通のプロファイルから始める（ログインし直す）。
+    pub fn adopt_browser_profile(&self) -> Option<PathBuf> {
+        let shared = self.browser_profile();
+        if shared.exists() {
+            return None;
+        }
+        let dir = self.data.join("browser");
+        let newest = fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .filter(|e| e.path().is_dir() && e.file_name() != SHARED_BROWSER)
+            .filter_map(|e| Some((newest_mtime(&e.path(), 3)?, e.path())))
+            .max_by_key(|(t, _)| *t)?
+            .1;
+        fs::rename(&newest, &shared).ok()?;
+        Some(newest)
     }
     pub fn manager_workdir(&self) -> PathBuf {
         self.data.join("manager-workdir")
@@ -178,6 +200,8 @@ impl Paths {
 
     /// ディレクトリと、規則ファイルの初期値を用意する。
     pub fn prepare(&self) -> Result<()> {
+        // 作業種別ごとのブラウザーのプロファイルを使っていたら、最後に使ったものを共通のものにする
+        let _ = self.adopt_browser_profile();
         for d in [
             self.data.clone(),
             self.mailbox(),
@@ -191,6 +215,29 @@ impl Paths {
         }
         Ok(())
     }
+}
+
+/// 共通のブラウザーのプロファイルのフォルダー名（`<データ>/browser/` の下）。
+const SHARED_BROWSER: &str = "shared";
+
+/// フォルダーの中で、いちばん新しいファイルの更新時刻（`depth` 段まで見る）。
+fn newest_mtime(dir: &Path, depth: usize) -> Option<std::time::SystemTime> {
+    let mut best = fs::metadata(dir).and_then(|m| m.modified()).ok();
+    if depth == 0 {
+        return best;
+    }
+    for e in fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        let t = if p.is_dir() {
+            newest_mtime(&p, depth - 1)
+        } else {
+            e.metadata().and_then(|m| m.modified()).ok()
+        };
+        if t > best {
+            best = t;
+        }
+    }
+    best
 }
 
 /// 人への通知。
@@ -389,6 +436,8 @@ enum After {
 struct Launch {
     name: String,
     role: String,
+    /// 作業種別の名前（ワーカーで、依頼に書かれていたとき）。無ければプロファイルと作業ディレクトリで探す
+    work_type: Option<String>,
     profile: String,
     workdir: String,
     skip_permissions: bool,
@@ -567,9 +616,8 @@ impl Core {
         let (work_type, browser, host) = if role == "worker" {
             let rules = self.rules(mem);
             let w = rules
-                .workers
-                .iter()
-                .find(|w| w.profile == profile && w.workdirs.iter().any(|d| same_path(d, workdir)));
+                .find_worker(l.work_type.as_deref(), profile, workdir)
+                .ok();
             (
                 w.and_then(|w| w.name.clone()),
                 w.is_some_and(|w| w.name.is_some() && !w.browser_sites.is_empty()),
@@ -1075,9 +1123,11 @@ impl Core {
     /// ワーカーのブラウザーのタブを閉じ、依頼の置き場所を片付ける。
     fn release_browser(&self, s: &SessionRow) {
         banto_core::browser::clear_browser_dir(&SessionBox::new(&s.box_dir));
-        let Some(t) = &s.work_type else { return };
+        if s.work_type.is_none() {
+            return;
+        }
         let host = self.browser.clone();
-        let profile = self.paths.browser_profile(t);
+        let profile = self.paths.browser_profile();
         let name = s.name.clone();
         std::thread::spawn(move || host.close_tab(&profile, &name));
     }
@@ -1139,7 +1189,7 @@ impl Core {
                     "人に頼みました。済むと受け取り箱に知らせが届きます。それまでブラウザーは操作せず、知らせを read_inbox で受け取ってから続けてください。".into(),
                 )?;
                 let host = self.browser.clone();
-                let profile = self.paths.browser_profile(&work_type);
+                let profile = self.paths.browser_profile();
                 let name = s.name.clone();
                 std::thread::spawn(move || {
                     let _ = host.front(&profile, &name);
@@ -1154,7 +1204,7 @@ impl Core {
                 continue;
             }
             let host = self.browser.clone();
-            let profile = self.paths.browser_profile(&work_type);
+            let profile = self.paths.browser_profile();
             let tab = s.name.clone();
             let op = r.op.clone();
             let sites = sites.clone();
@@ -1266,11 +1316,10 @@ impl Core {
             g.0.session(name)?
                 .filter(|s| s.ended_at.is_none())
                 .with_context(|| format!("{name} は動いていません"))?;
-        let t = s
-            .work_type
+        s.work_type
             .with_context(|| format!("{name} は作業種別が分かりません"))?;
         let host = self.browser.clone();
-        let profile = self.paths.browser_profile(&t);
+        let profile = self.paths.browser_profile();
         let name = name.to_string();
         drop(g);
         std::thread::spawn(move || {
@@ -1420,6 +1469,7 @@ impl Core {
             Launch {
                 name: "manager".into(),
                 role: "manager".into(),
+                work_type: None,
                 profile: rules.manager.profile.clone(),
                 workdir,
                 skip_permissions: false,
@@ -1446,6 +1496,7 @@ impl Core {
         &self,
         db: &Db,
         mem: &mut Mem,
+        work_type: Option<&str>,
         profile: &str,
         workdir: &str,
         name: &str,
@@ -1472,6 +1523,7 @@ impl Core {
             Launch {
                 name: name.into(),
                 role: "worker".into(),
+                work_type: work_type.map(str::to_string),
                 profile: profile.into(),
                 workdir: workdir.into(),
                 skip_permissions,
@@ -1766,6 +1818,7 @@ impl Core {
         let from = m.from.as_str();
         match &req {
             Request::StartWorker {
+                work_type,
                 profile,
                 workdir,
                 name,
@@ -1788,7 +1841,14 @@ impl Core {
                 // 追加のフォルダーは、主人がチャットで見せたものだけそのまま。ほかは主人の判断に回す
                 let extra_denied = self.check_extra_dirs(db, extra_dirs)?;
                 let checked = rules
-                    .check_start(profile, workdir, name, running, db.starts_today()?)
+                    .check_start_as(
+                        work_type.as_deref(),
+                        profile,
+                        workdir,
+                        name,
+                        running,
+                        db.starts_today()?,
+                    )
                     .and_then(|rule| match &extra_denied {
                         Some(why) => Err(Denied(why.clone())),
                         None => Ok(rule),
@@ -1798,10 +1858,12 @@ impl Core {
                         let skip = rule.skip_permissions;
                         // 指定が無ければ、作業種別の既定のモデル
                         let model = model.clone().or_else(|| rule.model.clone());
+                        // プロファイルは作業種別のもの（名前で頼まれたとき、依頼のプロファイルは使わない）
                         self.start_worker(
                             db,
                             mem,
-                            profile,
+                            rule.name.as_deref(),
+                            &rule.profile,
                             workdir,
                             name,
                             *card,
@@ -1872,10 +1934,25 @@ impl Core {
                 }
                 db.add_approval(from, &req, "プロファイルの書き換え", None)?;
                 let why = reason.clone().unwrap_or_default();
+                // 共通のプロファイルを書き換えると、それを使う全作業種別のワーカーに入る
+                let users: Vec<&str> = rules
+                    .workers
+                    .iter()
+                    .filter(|w| &w.profile == profile)
+                    .filter_map(|w| w.name.as_deref())
+                    .collect();
+                let shared = if users.len() > 1 || profile == SHARED_PROFILE {
+                    format!(
+                        "\nこのプロファイルは共通のもので、今は {} の作業種別が使っています（これから足す作業種別も、既定でこれを使います）。書き換えると、そのすべてのワーカーに入ります。1つの作業種別だけに要るなら、その作業種別を専用のプロファイルに変えてから書き換えてください。",
+                        users.join("・")
+                    )
+                } else {
+                    String::new()
+                };
                 db.add_chat(
                     APP_NAME,
                     &format!(
-                        "{from} がプロファイル {profile} の Dockerfile の書き換えを求めています。{}\n\n{}",
+                        "{from} がプロファイル {profile} の Dockerfile の書き換えを求めています。{}{shared}\n\n{}",
                         if why.is_empty() { String::new() } else { format!("\n理由: {why}") },
                         line_diff(&old, dockerfile)
                     ),
@@ -2280,6 +2357,7 @@ impl Core {
         let rules = self.rules(mem);
         let res = match &a.request {
             Request::StartWorker {
+                work_type,
                 profile,
                 workdir,
                 name,
@@ -2292,25 +2370,38 @@ impl Core {
                     Err(anyhow::anyhow!("ワーカーの名前は worker- で始める"))
                 } else {
                     // 規則に書かれた組み合わせなら、その権限とモデルで動かす。書かれていなければ確認ありで動かす
-                    let rule = rules.workers.iter().find(|w| {
-                        &w.profile == profile && w.workdirs.iter().any(|d| same_path(d, workdir))
-                    });
+                    let rule = rules.find_worker(work_type.as_deref(), profile, workdir).ok();
                     let skip = rule.is_some_and(|w| w.skip_permissions);
                     let model = model.clone().or_else(|| rule.and_then(|w| w.model.clone()));
-                    self.start_worker(
-                        db,
-                        mem,
-                        profile,
-                        workdir,
-                        name,
-                        *card,
-                        instruction,
-                        skip,
-                        model.as_deref(),
-                        extra_dirs,
-                        Some(&a.from),
-                    )
-                    .map(|_| ())
+                    // プロファイルは、作業種別のもの。作業ディレクトリが範囲外でも、名前で頼まれた作業種別があればそのプロファイル。
+                    // どちらも無ければ（作業種別が消された・古い manager の依頼）、依頼のプロファイル
+                    let named = work_type.as_deref().and_then(|t| {
+                        rules.workers.iter().find(|w| w.name.as_deref() == Some(t))
+                    });
+                    let profile = rule
+                        .or(named)
+                        .map_or(profile.as_str(), |w| w.profile.as_str());
+                    if profile.is_empty() {
+                        Err(anyhow::anyhow!(
+                            "プロファイルが分からないので、{name} を起動できません（作業種別が無くなっています）"
+                        ))
+                    } else {
+                        self.start_worker(
+                            db,
+                            mem,
+                            rule.and_then(|w| w.name.as_deref()),
+                            profile,
+                            workdir,
+                            name,
+                            *card,
+                            instruction,
+                            skip,
+                            model.as_deref(),
+                            extra_dirs,
+                            Some(&a.from),
+                        )
+                        .map(|_| ())
+                    }
                 }
             }
             Request::AddWorkType {
@@ -3173,18 +3264,26 @@ fn check_profile_change(rules: &Rules, profile: &str, dockerfile: &str) -> Resul
     if dockerfile.len() > 64 * 1024 {
         bail!("Dockerfile が大きすぎます（64KB まで）");
     }
-    // 最初の命令（コメント・空行・パーサー指示を除く）が FROM localhost/koya/claude であること
-    let first = dockerfile
+    // 最初の命令（コメント・空行・パーサー指示を除く）が FROM で、最後の FROM（できあがるイメージの土台）が
+    // localhost/koya/claude であること。途中の段（FROM golang AS golang など）から COPY --from で取り込むのはよい
+    let lines: Vec<&str> = dockerfile
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .unwrap_or("");
-    let mut words = first.split_whitespace();
-    let ok = matches!(words.next(), Some(w) if w.eq_ignore_ascii_case("FROM"))
-        && words.next() == Some("localhost/koya/claude");
-    if !ok {
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let is_from = |l: &str| {
+        l.split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("FROM"))
+    };
+    let first_is_from = lines.first().is_some_and(|l| is_from(l));
+    let last_base = lines
+        .iter()
+        .rfind(|l| is_from(l))
+        .and_then(|l| l.split_whitespace().nth(1));
+    if !first_is_from || last_base != Some("localhost/koya/claude") {
         bail!(
-            "Dockerfile は FROM localhost/koya/claude で始めてください（Claude Code が入ったイメージにするため）"
+            "Dockerfile は FROM で始め、最後の FROM を localhost/koya/claude にしてください（Claude Code が入ったイメージにするため。途中の段から COPY --from で取り込むのは構いません）"
         );
     }
     Ok(())
@@ -3284,12 +3383,17 @@ fn describe_request(r: &Request) -> String {
     match r {
         Request::StartWorker {
             name,
+            work_type,
             profile,
             workdir,
             model,
             ..
         } => format!(
-            "{name} の起動（{profile}・{workdir}{}）",
+            "{name} の起動（{}・{workdir}{}）",
+            work_type
+                .as_deref()
+                .map(|t| format!("作業種別「{t}」"))
+                .unwrap_or_else(|| profile.clone()),
             model
                 .as_deref()
                 .map(|m| format!("・{m}"))

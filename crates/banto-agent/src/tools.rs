@@ -80,9 +80,10 @@ pub fn list(env: &Env) -> Vec<Value> {
         v.extend([
             tool(
                 "request_start_worker",
-                "ワーカーの起動を管理アプリに依頼する。使えるプロファイルと作業ディレクトリは read_board の allowed.workers から選ぶ。規則の範囲外なら実行されず、人に判断を求める。結果は受け取り箱に届く。",
+                "ワーカーの起動を管理アプリに依頼する。作業種別（read_board の allowed.workers[].name）と、その作業ディレクトリを選ぶ。規則の範囲外なら実行されず、人に判断を求める。結果は受け取り箱に届く。",
                 json!({
-                    "profile": { "type": "string", "description": "koya のプロファイル（read_board の allowed.workers[].profile）" },
+                    "work_type": { "type": "string", "description": "作業種別の名前（read_board の allowed.workers[].name）。プロファイル・覚え書き・ブラウザーやホストの内線の許しは、この作業種別のものになる" },
+                    "profile": { "type": "string", "description": "koya のプロファイル。work_type を書けば要らない（書いても作業種別のものを使う）" },
                     "workdir": { "type": "string", "description": "作業ディレクトリ（read_board の allowed.workers[].workdirs のどれか）" },
                     "name": { "type": "string", "description": "セッション名。worker- で始まる英数字とハイフン" },
                     "card": { "type": "integer", "description": "担当させるカード番号" },
@@ -90,7 +91,7 @@ pub fn list(env: &Env) -> Vec<Value> {
                     "model": { "type": "string", "description": "ワーカーのモデル（例: sonnet、opus、haiku）。省略すると作業種別の既定（allowed.workers[].model）" },
                     "extra_dirs": { "type": "array", "items": { "type": "string" }, "description": "作業ディレクトリのほかに、読むだけで見せるフォルダー。主人がチャットで見せたもの（read_board の shared_dirs）なら、そのまま起動する。ほかは主人の承認が要る" }
                 }),
-                &["profile", "workdir", "name", "instruction"],
+                &["work_type", "workdir", "name", "instruction"],
             ),
             tool(
                 "request_stop_worker",
@@ -130,17 +131,17 @@ pub fn list(env: &Env) -> Vec<Value> {
                 "作業種別（ワーカーの種類: 名前・koya のプロファイル・作業ディレクトリ）の登録を管理アプリに依頼する。主人がチャットで承認したときだけ登録される。結果は受け取り箱に届く。",
                 json!({
                     "name": { "type": "string", "description": "作業種別の名前（例: 開発、資料作成）" },
-                    "profile": { "type": "string", "description": "koya のプロファイル。英数字とハイフン（例: banto-dev、banto-docs）。永続ホームが分かれる" },
+                    "profile": { "type": "string", "description": "koya のプロファイル。省略すると、全作業種別で共通の banto-worker（スキルや設定を共有する）。特別なソフトが要るときだけ、専用の名前（英数字とハイフン。例: banto-docs）にする" },
                     "workdirs": { "type": "array", "items": { "type": "string" }, "description": "ワーカーに渡してよい作業ディレクトリ（主人が言ったとおりのパス）" },
                     "skip_permissions": { "type": "boolean", "description": "確認なしで動かすか" },
                     "reason": { "type": "string", "description": "登録したい理由（主人に見せる）" },
                     "model": { "type": "string", "description": "この作業種別のワーカーの既定のモデル（例: sonnet、opus）。省略すると Claude Code の既定" }
                 }),
-                &["name", "profile", "workdirs"],
+                &["name", "workdirs"],
             ),
             tool(
                 "request_profile_change",
-                "作業種別のプロファイル（koya）の Dockerfile の書き換えを管理アプリに依頼する。今の中身は read_board の allowed.workers[].dockerfile にある。主人がチャットで承認したときだけ書き換わる。FROM localhost/koya/claude で始めること（Claude Code が入ったイメージにするため）。結果は受け取り箱に届く。",
+                "作業種別のプロファイル（koya）の Dockerfile の書き換えを管理アプリに依頼する。今の中身は read_board の allowed.workers[].dockerfile にある。主人がチャットで承認したときだけ書き換わる。最後の FROM（できあがるイメージの土台）は localhost/koya/claude にすること（Claude Code が入ったイメージにするため。途中の段から COPY --from で取り込むのはよい）。結果は受け取り箱に届く。",
                 json!({
                     "profile": { "type": "string", "description": "作業種別のプロファイル（allowed.workers[].profile）" },
                     "dockerfile": { "type": "string", "description": "新しい Dockerfile の全文" },
@@ -154,13 +155,13 @@ pub fn list(env: &Env) -> Vec<Value> {
                 json!({
                     "work_types": {
                         "type": "array",
-                        "description": "作業種別の変更か追加。name で指す。無い name なら追加になり、profile と workdirs が要る",
+                        "description": "作業種別の変更か追加。name で指す。無い name なら追加になり、workdirs が要る（profile を省くと共通の banto-worker）",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "name": { "type": "string", "description": "作業種別の名前" },
                                 "new_name": { "type": "string", "description": "名前を変えるとき、新しい名前" },
-                                "profile": { "type": "string", "description": "koya のプロファイル" },
+                                "profile": { "type": "string", "description": "koya のプロファイル。共通は banto-worker。特別なソフトが要る作業種別だけ専用の名前にする" },
                                 "workdirs": { "type": "array", "items": { "type": "string" }, "description": "作業ディレクトリ（全部で置き換える。主人が言ったパスをそのまま使う）" },
                                 "skip_permissions": { "type": "boolean", "description": "確認なしで動かすか" },
                                 "model": { "type": "string", "description": "既定のモデル（空文字で Claude Code の既定）" },
@@ -261,10 +262,16 @@ pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
         }
         "request_start_worker" => {
             manager_only(env, name)?;
+            if opt_s(args, "work_type").is_none_or(|t| t.is_empty())
+                && opt_s(args, "profile").is_none_or(|p| p.is_empty())
+            {
+                bail!("work_type（作業種別の名前）を指定してください");
+            }
             request(
                 env,
                 Request::StartWorker {
-                    profile: s(args, "profile")?.into(),
+                    work_type: opt_s(args, "work_type").filter(|t| !t.is_empty()),
+                    profile: opt_s(args, "profile").unwrap_or_default(),
                     workdir: s(args, "workdir")?.into(),
                     name: s(args, "name")?.into(),
                     card: opt_i(args, "card"),
@@ -346,7 +353,9 @@ pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
                 env,
                 Request::AddWorkType {
                     name: s(args, "name")?.into(),
-                    profile: s(args, "profile")?.into(),
+                    profile: opt_s(args, "profile")
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or_else(|| banto_core::rules::SHARED_PROFILE.into()),
                     workdirs,
                     skip_permissions: args
                         .get("skip_permissions")
