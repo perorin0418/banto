@@ -919,7 +919,6 @@ function VoiceToggle() {
           止める
         </button>
       )}
-      {v.on && <span className="voice-credit">{VOICE_CREDIT}</span>}
     </>
   );
 }
@@ -1638,6 +1637,8 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
                 <dd><code>{cur.data_dir}</code></dd>
                 <dt>manager の作業ディレクトリ（自動）</dt>
                 <dd><code>{cur.manager_workdir}</code></dd>
+                <dt>読み上げの音声</dt>
+                <dd>{VOICE_CREDIT}</dd>
               </dl>
               <p className="muted small">保存すると規則ファイルは決まった形で書き直され、手で書き足したコメントは消えます。</p>
             </div>

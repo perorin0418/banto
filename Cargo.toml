@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/banto-core", "crates/banto-agent", "app/src-tauri"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.12.1"
 edition = "2024"
 license = "MIT"
 
