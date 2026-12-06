@@ -3566,6 +3566,12 @@ fn write_session_files(
         hooks.insert(ev.into(), hook(ev));
     }
     let mut settings = json!({ "hooks": hooks });
+    if role == "manager" {
+        // manager の banto の道具は、かんばんと受け取り箱の読み書きと、主人への依頼（承認が要る）だけ。
+        // Claude Code の自動の判定（auto モード）に止められないよう、許可済みにする。
+        // 依頼の中身が「ホストの内線」「確認なしで動かす」でも、決めるのは主人の承認。
+        settings["permissions"] = json!({ "allow": ["mcp__banto"] });
+    }
     if skip_permissions {
         // 確認なしで動かすときに最初に出る警告を出さない（規則ファイルで人が許したときだけ）。
         settings["skipDangerousModePermissionPrompt"] = json!(true);

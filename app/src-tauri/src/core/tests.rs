@@ -250,6 +250,9 @@ fn manager_starts_read_only_with_prompt() {
     assert!(root.join("mcp.json").exists());
     let settings = fs::read_to_string(root.join("settings.json")).unwrap();
     assert!(!settings.contains("skipDangerousModePermissionPrompt"));
+    // banto の道具（依頼を含む）は、Claude Code の自動の判定に止められない
+    let v: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(v["permissions"]["allow"], serde_json::json!(["mcp__banto"]));
     assert!(t.core.start_manager().is_err(), "二重に起動しない");
 }
 

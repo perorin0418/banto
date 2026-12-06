@@ -186,6 +186,7 @@ banto/main/
    - `theme`：未設定のときだけ `dark`。
    - `projects[<作業ディレクトリ>].hasTrustDialogAccepted: true`：「このフォルダーを信頼するか」の確認を出さない。
    - 確認なしのワーカーは、受け取り箱の `settings.json` に `skipDangerousModePermissionPrompt: true` を書く。最初に出る警告を出さないためで、永続ホームの設定は変えない。
+   - manager は、受け取り箱の `settings.json` に `permissions.allow: ["mcp__banto"]` を書き、banto の道具を許可済みにする。manager の道具はかんばんと受け取り箱の読み書きと主人への依頼だけで、強い権限（ホストの内線・確認なしで動かす）を与える依頼でも、決めるのは主人の承認。Claude Code の auto モードの判定が、依頼そのものを「確認なしでホストを操作できるようにする変更」として止めたため（2026-12-06）。ワーカーには書かない（ホストの内線の道具があるため）。
    - これらが無いと、新しいホームの Claude Code は各確認の画面で止まる。`--dangerously-skip-permissions` を付けても、信頼の確認は出る（2026-12-05、Claude Code 2.1.332 で確認）。
 4. コンテナの中に、切り離した tmux のセッションを作る。コンテナの既定のユーザーで動くので `-u` は要らない。
    `docker exec <コンテナ> tmux -f /etc/koya/tmux.conf new-session -d -s <名前> -x 200 -y 50 -- sh -c 'set -a; . "$0"; set +a; rm -f "$0"; exec "$@"' /banto/<名前>/.secrets env BANTO_NAME=<名前> BANTO_ROLE=<役割> BANTO_BOX=/banto/<名前> claude --mcp-config /banto/<名前>/mcp.json --settings /banto/<名前>/settings.json [--dangerously-skip-permissions] [--append-system-prompt-file /banto/<名前>/prompt.md] 受け取り箱を確認して`
