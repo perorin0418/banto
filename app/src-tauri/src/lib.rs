@@ -8,6 +8,7 @@ mod prep;
 mod pty;
 mod runtime;
 mod updater;
+mod voice;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ struct App {
     core: Arc<Core>,
     terms: Arc<Terminals>,
     updater: Arc<updater::Updater>,
+    voice: Arc<voice::Voice>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -78,6 +80,46 @@ async fn chat_send(
     let r = blocking(move || core.chat_send(&text, &dirs, card)).await;
     let _ = handle.emit("overview-changed", ());
     r
+}
+
+/// 読み上げを使えるようにする（VOICEVOX のコンテナを起動する。すぐ戻る）。
+#[tauri::command]
+fn voice_start(app: State<'_, App>) -> voice::VoiceState {
+    app.voice.start();
+    app.voice.state()
+}
+
+/// 読み上げをやめる（コンテナを止める）。
+#[tauri::command]
+async fn voice_stop(app: State<'_, App>) -> CmdResult<()> {
+    let v = app.voice.clone();
+    blocking(move || {
+        v.stop();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+fn voice_state(app: State<'_, App>) -> voice::VoiceState {
+    app.voice.state()
+}
+
+/// チャットの文を、読み上げる文の並びにする。
+#[tauri::command]
+fn voice_sentences(text: String) -> Vec<String> {
+    voice::speech_sentences(&text)
+}
+
+/// 1文を合成し、WAV を base64 で返す。
+#[tauri::command]
+async fn voice_synth(app: State<'_, App>, text: String) -> CmdResult<String> {
+    let v = app.voice.clone();
+    blocking(move || {
+        let wav = v.synth(&text)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(wav))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -566,6 +608,7 @@ pub fn run() {
                 core: core.clone(),
                 terms: Arc::new(Terminals::default()),
                 updater,
+                voice: Arc::new(voice::Voice::from_env()),
             });
             // 完了の列は出さないので、前の版で完了にしたまま残っているカードはアーカイブに入れる
             if let Err(e) = core.archive_cards(&[]) {
@@ -618,6 +661,11 @@ pub fn run() {
             set_manager_model,
             archive_cards,
             unarchive_card,
+            voice_start,
+            voice_stop,
+            voice_state,
+            voice_sentences,
+            voice_synth,
             delete_card,
             browser_done,
             browser_front,
@@ -645,6 +693,8 @@ pub fn run() {
                 && let Some(a) = app.try_state::<App>()
             {
                 a.core.close_all_lines();
+                // 読み上げのコンテナも止める
+                a.voice.stop();
             }
         });
 }

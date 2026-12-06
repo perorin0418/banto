@@ -6,6 +6,7 @@ import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateCh
 import { TerminalPane } from "./TerminalPane";
 import { AppNotice, CardLink, CardLinkContext, PlainText, RichText, type CardLinks } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
+import { useVoice, VoiceContext, voiceLabel, VOICE_CREDIT } from "./voice";
 import "./App.css";
 
 type Ask = { title: string; label: string; onOk: (text: string) => Promise<void> };
@@ -363,6 +364,7 @@ export default function App() {
     [ov],
   );
   const [unread, markSeen] = useCardSeen(ov?.chat);
+  const voice = useVoice(ov?.chat);
   // 開いているカードの会話は、届いたそばから既読にする
   useEffect(() => {
     if (detail) markSeen(detail.id);
@@ -397,6 +399,7 @@ export default function App() {
 
   return (
     <CardLinkContext.Provider value={cardLinks}>
+    <VoiceContext.Provider value={voice}>
     <div className="app">
       <header className="top">
         <div className="brand">
@@ -626,6 +629,7 @@ export default function App() {
       {ask && <AskDialog ask={ask} onClose={() => setAsk(null)} onError={setError} after={refresh} />}
       {term && <TerminalPane name={term} onClose={() => setTerm(null)} />}
     </div>
+    </VoiceContext.Provider>
     </CardLinkContext.Provider>
   );
 }
@@ -889,8 +893,41 @@ function FolderIcon() {
 const who = (from: string) => (from === "master" ? "あなた" : from === "manager" ? "番頭" : from);
 
 /** チャットの1件。showCard なら、カードの話にそのカードを開くリンクを付ける。 */
+/** チャットの見出しの、読み上げを入れる・切るボタン。 */
+function VoiceToggle() {
+  const v = useContext(VoiceContext);
+  if (!v) return null;
+  const failed = v.state.state === "failed" ? v.state.detail : null;
+  return (
+    <>
+      <button
+        className={`btn small ${v.on ? "voice-on" : "ghost"}${failed ? " voice-failed" : ""}`}
+        aria-pressed={v.on}
+        title={
+          failed
+            ? `読み上げを使えません: ${failed}（押すと切ります）`
+            : v.on
+              ? `番頭の返事を読み上げます（${VOICE_CREDIT}）。押すと切ります`
+              : `番頭の返事を、${VOICE_CREDIT} の声で読み上げます（初めては VOICEVOX の取得に数分かかります）`
+        }
+        onClick={v.toggle}
+      >
+        {voiceLabel(v)}
+      </button>
+      {v.speaking && (
+        <button className="btn small ghost" onClick={v.hush} title="今の読み上げをやめる">
+          止める
+        </button>
+      )}
+      {v.on && <span className="voice-credit">{VOICE_CREDIT}</span>}
+    </>
+  );
+}
+
 function ChatItem({ c, showCard }: { c: ChatEntry; showCard: boolean }) {
   const links = useContext(CardLinkContext);
+  const voice = useContext(VoiceContext);
+  const canSpeak = c.from === "manager" && voice?.on && voice.state.state === "ready";
   const app = c.from === "banto";
   const tag = showCard && c.card !== null && links ? <CardLink id={c.card} links={links} className="msg-card" /> : null;
   return (
@@ -901,6 +938,11 @@ function ChatItem({ c, showCard }: { c: ChatEntry; showCard: boolean }) {
         <div className="msg-meta">
           {tag}
           {who(c.from)} <time>{c.at.slice(11, 16)}</time>
+          {canSpeak && (
+            <button className="msg-speak" title="この返事を読み上げる" onClick={() => voice.speak(c.text)}>
+              読む
+            </button>
+          )}
         </div>
       )}
       {app ? (
@@ -1140,6 +1182,7 @@ function ChatPanel(props: {
             画面
           </button>
         )}
+        <VoiceToggle />
       </div>
       {topics.length > 0 && (
         <div className="chat-topics" role="tablist" aria-label="話題で絞る">
