@@ -131,6 +131,10 @@ CREATE TABLE IF NOT EXISTS chat (
   text TEXT NOT NULL,
   card INTEGER
 );
+CREATE TABLE IF NOT EXISTS watch_runs (
+  name TEXT PRIMARY KEY,
+  at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   at TEXT NOT NULL,
@@ -462,6 +466,35 @@ impl Db {
                 .execute("DELETE FROM approvals WHERE id = ?1", [a.id])?;
         }
         Ok(gone)
+    }
+
+    // ---- 見張り ----
+
+    /// 見張りを最後に頼んだ時刻（無ければ None）。
+    pub fn watch_last(&self, name: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT at FROM watch_runs WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_watch_last(&self, name: &str, at: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO watch_runs (name, at) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET at = ?2",
+            params![name, at],
+        )?;
+        Ok(())
+    }
+
+    /// これまでに動かしたことのある見張りの名前。
+    pub fn watch_names(&self) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT name FROM watch_runs ORDER BY name")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- 人が見せてよいとしたフォルダー ----

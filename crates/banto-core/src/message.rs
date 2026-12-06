@@ -157,6 +157,9 @@ pub enum Request {
         /// 見回りの間隔（分。0 で止める）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         patrol_minutes: Option<u64>,
+        /// 見張り（全部で置き換える。空の配列で全部やめる）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watches: Option<Vec<crate::rules::WatchRule>>,
         #[serde(default)]
         reason: Option<String>,
     },

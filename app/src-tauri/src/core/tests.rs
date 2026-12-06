@@ -711,6 +711,7 @@ fn save_setup_writes_work_types_and_token() {
             common: None,
             manager_model: Some(" opus ".into()),
             token: Some(" tok-9 ".into()),
+            watches: None,
         })
         .unwrap();
     let v = t.core.setup().unwrap();
@@ -745,6 +746,7 @@ fn save_setup_writes_work_types_and_token() {
             common: None,
             manager_model: None,
             token: Some("".into()),
+            watches: None,
         })
         .unwrap();
     assert_eq!(fs::read_to_string(t.core.paths.token()).unwrap(), "tok-9\n");
@@ -767,7 +769,8 @@ fn save_setup_writes_work_types_and_token() {
                     work_types: bad,
                     common: None,
                     manager_model: None,
-                    token: None
+                    token: None,
+                    watches: None,
                 })
                 .is_err()
         );
@@ -1947,6 +1950,7 @@ fn browser_sites_in_settings() {
     let input = SetupInput {
         work_types: v.work_types.clone(),
         token: None,
+        watches: None,
         common: None,
         manager_model: None,
     };
@@ -1966,6 +1970,7 @@ fn browser_sites_in_settings() {
             .save_setup(SetupInput {
                 work_types: bad,
                 token: None,
+                watches: None,
                 common: None,
                 manager_model: None,
             })
@@ -2018,6 +2023,7 @@ fn re_register_work_type_keeps_browser_sites() {
         .save_setup(SetupInput {
             work_types: v.work_types,
             token: None,
+            watches: None,
             common: None,
             manager_model: None,
         })
@@ -2125,6 +2131,7 @@ fn settings_change_from_chat_needs_approval() {
         .save_setup(SetupInput {
             work_types: v.work_types,
             token: Some("tok".into()),
+            watches: None,
             common: None,
             manager_model: None,
         })
@@ -2145,6 +2152,7 @@ fn settings_change_from_chat_needs_approval() {
         max_workers: Some(2),
         max_starts_per_day: None,
         patrol_minutes: Some(0),
+        watches: None,
         reason: Some("1つにまとめる".into()),
     };
     t.send("manager", Message::request("manager", req.clone()));
@@ -2206,6 +2214,7 @@ fn settings_change_from_chat_needs_approval() {
                 max_workers: None,
                 max_starts_per_day: None,
                 patrol_minutes: None,
+                watches: None,
                 reason: None,
             },
         ),
@@ -2234,6 +2243,7 @@ fn settings_change_from_chat_needs_approval() {
                 max_workers: None,
                 max_starts_per_day: None,
                 patrol_minutes: None,
+                watches: None,
                 reason: None,
             },
         ),
@@ -2258,6 +2268,7 @@ fn settings_change_rejected() {
                 max_workers: None,
                 max_starts_per_day: None,
                 patrol_minutes: None,
+                watches: None,
                 reason: None,
             },
         ),
@@ -2682,4 +2693,97 @@ fn browser_profile_is_shared_and_adopts_newest() {
     assert_eq!(paths.adopt_browser_profile(), None);
     // 作業種別に関係なく同じ場所
     assert!(shared.ends_with("browser/shared"));
+}
+
+#[test]
+fn watch_worker_runs_periodically() {
+    let t = setup("");
+    // 見張り用の作業種別（ホストの内線を許す）と、見張り mail（10 分ごと）
+    let base = fs::read_to_string(t.core.paths.rules()).unwrap().replace(
+        "  - { profile: banto-dev,",
+        &format!(
+            "  - {{ name: 見張り, profile: banto-dev, workdirs: ['{}'], host_exec: true }}\n  - {{ profile: banto-dev,",
+            t.workdir
+        ),
+    );
+    let add_watch = |paused: bool| {
+        fs::write(
+            t.core.paths.rules(),
+            format!(
+                "{base}\nwatches:\n  - {{ name: mail, work_type: 見張り, interval_minutes: 10, instruction: 'Outlook の新着を見る', paused: {paused} }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    add_watch(false);
+    t.core.start_manager().unwrap();
+    t.core.tick();
+    // 見張りのワーカーが起動し、指示が届く（manager の数の上限には数えない）
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("start c-banto-dev worker-mail")),
+        "{:?}",
+        t.fake.calls()
+    );
+    let first = t.inbox_bodies("worker-mail");
+    assert!(first[0].contains("見張り「mail」"), "{first:?}");
+    assert!(first[0].contains("Outlook の新着を見る"));
+    assert!(first[0].contains("10 分前より後"));
+    let mcp = fs::read_to_string(t.sbox("worker-mail").root().join("mcp.json")).unwrap();
+    assert!(mcp.contains("BANTO_HOST"), "作業種別の許しが効く: {mcp}");
+
+    // 読んで作業し、入力待ちに戻る。間隔が来るまでは次を頼まない
+    t.sbox("worker-mail").take_inbox().unwrap();
+    t.set_state("worker-mail", State::Working);
+    t.core.tick();
+    t.set_state("worker-mail", State::Idle);
+    t.core.tick();
+    assert!(t.inbox_bodies("worker-mail").is_empty());
+    assert!(
+        !t.fake
+            .calls()
+            .iter()
+            .any(|c| c == "send worker-mail /clear")
+    );
+
+    // 間隔が過ぎたら、会話を消してから、前回の時刻を添えて頼む
+    t.core
+        .inner
+        .lock()
+        .unwrap()
+        .0
+        .set_watch_last("mail", "2026-01-01 09:00:00")
+        .unwrap();
+    t.core.tick();
+    assert!(
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| c == "send worker-mail /clear"),
+        "{:?}",
+        t.fake.calls()
+    );
+    let next = t.inbox_bodies("worker-mail");
+    assert!(
+        next[0].contains("前回の確認は 2026-01-01 09:00:00"),
+        "{next:?}"
+    );
+
+    // manager は、見張りのワーカーの名前を使えない
+    t.send("manager", t.start_req("worker-mail", None));
+    t.core.tick();
+    assert!(
+        t.inbox_bodies("manager")
+            .iter()
+            .any(|b| b.contains("見張りのワーカーの名前")),
+        "{:?}",
+        t.inbox_bodies("manager")
+    );
+
+    // 止めたら、ワーカーも止める
+    add_watch(true);
+    t.core.tick();
+    assert!(t.fake.calls().iter().any(|c| c == "kill worker-mail"));
 }

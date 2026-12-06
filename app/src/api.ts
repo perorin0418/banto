@@ -108,7 +108,20 @@ export interface WorkType {
   host_exec: boolean;
 }
 
+/** 見張り（メール・Teams などの新着を、決まった間隔でワーカーに確かめさせる） */
+export interface WatchRule {
+  /** 英数字とハイフン。ワーカーの名前は worker-<name> */
+  name: string;
+  /** 起動する作業種別の名前 */
+  work_type: string;
+  interval_minutes: number;
+  /** 毎回送る指示 */
+  instruction: string;
+  paused: boolean;
+}
+
 export interface SetupView {
+  watches: WatchRule[];
   work_types: WorkType[];
   common: string;
   manager_model: string | null;
@@ -119,6 +132,7 @@ export interface SetupView {
 }
 
 export interface SetupInput {
+  watches: WatchRule[] | null;
   work_types: WorkType[];
   common: string | null;
   manager_model: string | null;

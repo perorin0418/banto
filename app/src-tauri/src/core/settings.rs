@@ -16,6 +16,7 @@ pub(super) struct SettingsPatch<'a> {
     pub max_workers: Option<usize>,
     pub max_starts_per_day: Option<usize>,
     pub patrol_minutes: Option<u64>,
+    pub watches: Option<&'a Vec<banto_core::rules::WatchRule>>,
 }
 
 impl<'a> SettingsPatch<'a> {
@@ -29,6 +30,7 @@ impl<'a> SettingsPatch<'a> {
                 max_workers,
                 max_starts_per_day,
                 patrol_minutes,
+                watches,
                 ..
             } => Some(SettingsPatch {
                 work_types,
@@ -38,6 +40,7 @@ impl<'a> SettingsPatch<'a> {
                 max_workers: *max_workers,
                 max_starts_per_day: *max_starts_per_day,
                 patrol_minutes: *patrol_minutes,
+                watches: watches.as_ref(),
             }),
             _ => None,
         }
@@ -166,6 +169,62 @@ fn describe_work_type(before: Option<&WorkType>, after: &WorkType) -> Vec<String
     );
     if bm != am {
         out.push(format!("{head}の覚え書き:\n{}", line_diff(&bm, &am)));
+    }
+    out
+}
+
+/// 見張りの変わるところ（人に見せる文）。
+fn describe_watches(
+    before: &[banto_core::rules::WatchRule],
+    after: &[banto_core::rules::WatchRule],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for b in before {
+        if !after.iter().any(|a| a.name == b.name) {
+            out.push(format!("見張り「{}」をやめる", b.name));
+        }
+    }
+    for a in after {
+        let head = format!("見張り「{}」", a.name);
+        match before.iter().find(|b| b.name == a.name) {
+            None => out.push(format!(
+                "{head}を足す: 作業種別「{}」で {} 分ごと{}\n指示:\n{}",
+                a.work_type,
+                a.interval_minutes,
+                if a.paused {
+                    "（止めておく）"
+                } else {
+                    ""
+                },
+                a.instruction
+            )),
+            Some(b) => {
+                if b.work_type != a.work_type {
+                    out.push(format!(
+                        "{head}の作業種別: {} → {}",
+                        b.work_type, a.work_type
+                    ));
+                }
+                if b.interval_minutes != a.interval_minutes {
+                    out.push(format!(
+                        "{head}の間隔（分）: {} → {}",
+                        b.interval_minutes, a.interval_minutes
+                    ));
+                }
+                if b.paused != a.paused {
+                    out.push(format!(
+                        "{head}: {}",
+                        if a.paused { "止める" } else { "動かす" }
+                    ));
+                }
+                if b.instruction != a.instruction {
+                    out.push(format!(
+                        "{head}の指示:\n{}",
+                        line_diff(&b.instruction, &a.instruction)
+                    ));
+                }
+            }
+        }
     }
     out
 }
@@ -311,6 +370,14 @@ impl Core {
             p.patrol_minutes,
             0,
         )?;
+        let watches = match p.watches {
+            Some(ws) => {
+                let ws = check_watches(ws)?;
+                lines.extend(describe_watches(&cur.watches, &ws));
+                Some(ws)
+            }
+            None => None,
+        };
         if lines.is_empty() {
             bail!("今の設定と変わるところがありません");
         }
@@ -322,6 +389,7 @@ impl Core {
                 common,
                 manager_model,
                 token: None,
+                watches,
             },
             max_workers,
             max_starts_per_day,

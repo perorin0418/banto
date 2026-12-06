@@ -365,3 +365,15 @@ code { font-size: 12px; word-break: break-all; }
 .thinking-dots i:nth-child(3) { animation-delay: 0.4s; }
 @keyframes thinking-dot { 0%, 80%, 100% { opacity: 0.25; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-2px); } }
 @media (prefers-reduced-motion: reduce) { .thinking-dots i { animation: none; opacity: 0.6; } }
+
+/* 設定の「見張り」 */
+.watch-item { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+.watch-row { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; }
+.watch-row input:not([type="checkbox"]), .watch-row select { height: 38px; box-sizing: border-box; }
+.watch-row .check { align-self: center; }
+.watch-row .btn { align-self: center; }
+.watch-row .field { flex: 1 1 160px; margin-bottom: 8px; }
+.watch-row .watch-interval { flex: 0 0 90px; }
+.watch-row .spacer { flex: 1; }
+.watch-item select, .watch-item input[type="number"] { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+.watch-item select { padding: 0 8px; }

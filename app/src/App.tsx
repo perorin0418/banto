@@ -2,7 +2,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import type { RefObject } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type ChatEntry, type ArchivedCard, type BrowserWait } from "./api";
+import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type WatchRule, type ChatEntry, type ArchivedCard, type BrowserWait } from "./api";
 import { TerminalPane } from "./TerminalPane";
 import { AppNotice, CardLink, CardLinkContext, PlainText, RichText, type CardLinks } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
@@ -1227,10 +1227,85 @@ function ModelList() {
   );
 }
 
+/** 見張りを足すときのひな形（メール）。媒体ごとのやり方は指示と作業種別に書く（banto は媒体を知らない）。 */
+const NEW_WATCH: WatchRule = {
+  name: "mail",
+  work_type: "",
+  interval_minutes: 10,
+  instruction:
+    "Outlook（デスクトップ版）の受信トレイの新着メールを確かめる。\nホストの内線（naisen）を開き、ホストの PowerShell から、起動している Outlook を読む（Outlook が起動していなければ、そのことを manager に報告して終わる）。\n依頼や返事が要りそうなメールがあれば、差出人・件名・受信日時・要点を manager に報告する。",
+  paused: false,
+};
+
+/** 設定の「見張り」: 決まった間隔でワーカーに確かめさせること（メール・Teams など）。 */
+function WatchEditor(props: { watches: WatchRule[]; onChange: (w: WatchRule[]) => void; typeNames: string[] }) {
+  const { watches, onChange } = props;
+  const set = (i: number, f: (w: WatchRule) => WatchRule) => onChange(watches.map((w, j) => (j === i ? f(w) : w)));
+  return (
+    <div className="settings-body">
+      <p className="muted small">
+        決まった間隔で、ワーカー（worker-名前）に確かめさせます。banto はワーカーを動かしておき、間隔ごとに会話を消してから指示を送ります。見つけたものはワーカーが番頭に報告し、番頭がカードにするかを決めます。何をどう確かめるか（メールの読み方など）は、指示と作業種別（覚え書き・スキル）に書きます。ホストの Outlook などを読むなら、ホストの内線（naisen）を許した作業種別にします。
+      </p>
+      {watches.length === 0 && <p className="muted">見張りはありません。</p>}
+      {watches.map((w, i) => (
+        <section className="watch-item" key={i}>
+          <div className="watch-row">
+            <label className="field">
+              <span>名前（英数字とハイフン）</span>
+              <input value={w.name} placeholder="例: mail、teams" onChange={(e) => set(i, (x) => ({ ...x, name: e.target.value }))} />
+            </label>
+            <label className="field">
+              <span>作業種別</span>
+              <select value={w.work_type} onChange={(e) => set(i, (x) => ({ ...x, work_type: e.target.value }))}>
+                <option value="">（選ぶ）</option>
+                {[...new Set([...(w.work_type ? [w.work_type] : []), ...props.typeNames])].map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field watch-interval">
+              <span>間隔（分）</span>
+              <input
+                type="number"
+                min={1}
+                value={w.interval_minutes}
+                onChange={(e) => set(i, (x) => ({ ...x, interval_minutes: Math.max(1, Number(e.target.value) || 1) }))}
+              />
+            </label>
+          </div>
+          <label className="field">
+            <span>毎回送る指示</span>
+            <textarea className="memo" rows={5} value={w.instruction} onChange={(e) => set(i, (x) => ({ ...x, instruction: e.target.value }))} />
+          </label>
+          <div className="watch-row">
+            <label className="check">
+              <input type="checkbox" checked={w.paused} onChange={(e) => set(i, (x) => ({ ...x, paused: e.target.checked }))} />
+              止めておく（ワーカーも止めます）
+            </label>
+            <span className="spacer" />
+            <button className="btn small danger" onClick={() => onChange(watches.filter((_, j) => j !== i))}>
+              この見張りを消す
+            </button>
+          </div>
+        </section>
+      ))}
+      <button
+        className="btn small"
+        onClick={() => onChange([...watches, { ...NEW_WATCH, name: watches.some((w) => w.name === "mail") ? "" : "mail" }])}
+      >
+        ＋ 見張りを足す
+      </button>
+    </div>
+  );
+}
+
 /** 設定: 作業種別（ワーカーの種類ごとのプロファイルと作業ディレクトリ）と、Claude Code のトークン。タブで分ける。 */
 function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey: SendKey; onSendKey: (k: SendKey) => void }) {
   const [cur, setCur] = useState<SetupView | null>(null);
-  const [tab, setTab] = useState<"types" | "common" | "manager" | "token" | "keys" | "paths">("types");
+  const [tab, setTab] = useState<"types" | "watches" | "common" | "manager" | "token" | "keys" | "paths">("types");
+  const [watches, setWatches] = useState<WatchRule[]>([]);
   const [common, setCommon] = useState("");
   const [managerModel, setManagerModel] = useState("");
   const [types, setTypes] = useState<WorkType[]>([]);
@@ -1246,6 +1321,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
         setTypes(v.work_types.length ? v.work_types : [{ ...NEW_TYPE, name: "開発" }]);
         setManagerModel(v.manager_model ?? "");
         setCommon(v.common);
+        setWatches(v.watches);
         if (!v.token_set) setTab("token");
       })
       .catch((e) => setErr(String(e)));
@@ -1272,6 +1348,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
         manager_model: managerModel.trim() ? managerModel.trim() : null,
         common,
         token: token.trim() ? token.trim() : null,
+        watches,
       });
       props.onSaved();
       props.onClose();
@@ -1289,6 +1366,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
   const t = types[sel];
   const tabs: { id: typeof tab; label: string }[] = [
     { id: "types", label: `作業種別（${types.length}）` },
+    { id: "watches", label: `見張り（${watches.length}）` },
     { id: "common", label: "共通の指示" },
     { id: "manager", label: "番頭" },
     { id: "token", label: "Claude Code" },
@@ -1447,6 +1525,8 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
               </div>
             </div>
           )}
+
+          {tab === "watches" && <WatchEditor watches={watches} onChange={setWatches} typeNames={types.map((t) => t.name.trim()).filter(Boolean)} />}
 
           {tab === "common" && (
             <div className="settings-body common-body">

@@ -22,6 +22,44 @@ pub struct Rules {
     /// manager の設定。
     #[serde(default)]
     pub manager: ManagerRule,
+    /// 見張り（メール・Teams などの新着を、決まった間隔でワーカーに確かめさせる。設計書 4.15）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<WatchRule>,
+}
+
+/// 見張り。banto は `worker-<name>` を作業種別 `work_type` で常駐させ、間隔ごとに会話を消して指示を送る。
+/// 何をどう確かめるか（媒体ごとのやり方）は、指示と作業種別（覚え書き・スキル）に書く。banto は媒体を知らない。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchRule {
+    /// 見張りの名前（英数字とハイフン。例: mail、teams）。ワーカーの名前は worker-<name>
+    pub name: String,
+    /// 起動する作業種別の名前（その作業ディレクトリの1つ目で起動する）
+    pub work_type: String,
+    /// 確かめる間隔（分。1 以上）
+    #[serde(default = "default_watch_minutes")]
+    pub interval_minutes: u64,
+    /// 毎回送る指示（例: Outlook の受信トレイの新着を確かめ、依頼があれば manager に報告する）
+    pub instruction: String,
+    /// 止めておくとき true
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+}
+
+fn default_watch_minutes() -> u64 {
+    10
+}
+
+impl WatchRule {
+    /// この見張りのワーカーの名前。
+    pub fn worker_name(&self) -> String {
+        format!("worker-{}", self.name)
+    }
+}
+
+/// 見張りの名前として使えるか（ワーカーの名前 worker-<name> にするので、英数字とハイフン）。
+pub fn valid_watch_name(name: &str) -> bool {
+    valid_name(name) && name.len() <= 30
 }
 
 fn default_patrol() -> u64 {
@@ -207,6 +245,21 @@ impl Rules {
                 }
             }
         }
+        t.push_str("\n# 見張り。banto が worker-<name> を作業種別 work_type で常駐させ、interval_minutes ごとに会話を消して instruction を送る。\n");
+        if self.watches.is_empty() {
+            t.push_str("watches: []\n");
+        } else {
+            t.push_str("watches:\n");
+            for w in &self.watches {
+                t.push_str(&format!("  - name: {}\n", quote(&w.name)));
+                t.push_str(&format!("    work_type: {}\n", quote(&w.work_type)));
+                t.push_str(&format!("    interval_minutes: {}\n", w.interval_minutes));
+                if w.paused {
+                    t.push_str("    paused: true\n");
+                }
+                t.push_str(&format!("    instruction: {}\n", block(&w.instruction, 6)));
+            }
+        }
         t
     }
 
@@ -303,6 +356,27 @@ impl Rules {
         }
         Ok(rule)
     }
+}
+
+/// 複数行の文字列を YAML のブロック（|）にする。1行なら一重引用符。`indent` は中身の字下げ。
+/// 字下げを明示する（|2-）ので、空白で始まる行もそのまま戻る。末尾の改行は落とす。
+fn block(s: &str, indent: usize) -> String {
+    let s = s.trim_end();
+    if !s.contains('\n') {
+        return quote(s);
+    }
+    let pad = " ".repeat(indent);
+    let body: Vec<String> = s
+        .lines()
+        .map(|l| {
+            if l.is_empty() {
+                String::new()
+            } else {
+                format!("{pad}{l}")
+            }
+        })
+        .collect();
+    format!("|2-\n{}", body.join("\n"))
 }
 
 /// YAML の一重引用符の文字列にする（Windows のパスの \\ をそのまま書ける）。
@@ -452,6 +526,24 @@ workers:
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn watches_round_trip() {
+        let mut r = rules();
+        assert_eq!(Rules::parse(&r.to_text()).unwrap(), r);
+        r.watches.push(WatchRule {
+            name: "mail".into(),
+            work_type: "メール確認".into(),
+            interval_minutes: 15,
+            instruction: "Outlook の新着を確かめる。\n依頼があれば manager に報告する（'引用' も）"
+                .into(),
+            paused: true,
+        });
+        assert_eq!(Rules::parse(&r.to_text()).unwrap(), r);
+        assert_eq!(r.watches[0].worker_name(), "worker-mail");
+        assert!(valid_watch_name("teams-1"));
+        assert!(!valid_watch_name("メール"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use banto_core::mailbox::write_json_atomic;
-use banto_core::rules::{Denied, SHARED_PROFILE, valid_model, valid_name};
+use banto_core::rules::{Denied, SHARED_PROFILE, WatchRule, valid_model, valid_name};
 use banto_core::{
     APP_NAME, Column, Kind, MASTER, Message, Request, Rules, SessionBox, State, Status,
 };
@@ -353,6 +353,8 @@ pub struct SetupView {
     pub manager_workdir: String,
     pub data_dir: String,
     pub rules_path: String,
+    /// 見張り
+    pub watches: Vec<WatchRule>,
 }
 
 /// 「設定」の画面から保存する内容。
@@ -366,6 +368,9 @@ pub struct SetupInput {
     pub manager_model: Option<String>,
     /// 空なら今のトークンのまま
     pub token: Option<String>,
+    /// 見張り（全部で置き換える）。None なら変えない
+    #[serde(default)]
+    pub watches: Option<Vec<WatchRule>>,
 }
 
 /// 同じ未読に何回まで知らせるか（読まずに入力待ちに戻るのを繰り返したときに止める）。
@@ -411,6 +416,8 @@ struct Mem {
     starting: HashMap<String, DateTime<Local>>,
     /// コンテナを準備中のセッション（準備が終わったら起動する）
     pending: HashMap<String, Pending>,
+    /// 見張りごとの、最後に知らせた失敗（同じ失敗を何度も知らせない）
+    watch_errors: HashMap<String, String>,
     /// ブラウザーでの人の操作を待っているワーカー
     browser_waits: HashMap<String, BrowserWait>,
     /// ワーカーごとに開いたホストの内線（番号と、起動した naisen）
@@ -1629,6 +1636,7 @@ impl Core {
         self.close_lines_of_ended(db, mem, &sessions)?;
         let sessions = db.live_sessions()?;
         self.patrol(mem, &rules, &sessions)?;
+        self.run_watches(db, mem, &rules, rep)?;
         for s in &sessions {
             self.nudge(db, mem, s)?;
         }
@@ -1827,16 +1835,23 @@ impl Core {
                 model,
                 extra_dirs,
             } => {
-                // 準備中のワーカーも、動いている数に数える
+                // 見張りのワーカー（worker-<見張りの名前>）は banto が動かすので、manager は使えない
+                if rules.watches.iter().any(|w| &w.worker_name() == name) {
+                    bail!(
+                        "{name} は見張りのワーカーの名前なので使えません。別の名前で頼んでください"
+                    );
+                }
+                // 準備中のワーカーも、動いている数に数える（見張りのワーカーは数えない）
+                let is_watch = |n: &str| rules.watches.iter().any(|w| w.worker_name() == n);
                 let running = db
                     .live_sessions()?
                     .iter()
-                    .filter(|s| s.role == "worker")
+                    .filter(|s| s.role == "worker" && !is_watch(&s.name))
                     .count()
                     + mem
                         .pending
                         .values()
-                        .filter(|p| p.launch.role == "worker")
+                        .filter(|p| p.launch.role == "worker" && !is_watch(&p.launch.name))
                         .count();
                 // 追加のフォルダーは、主人がチャットで見せたものだけそのまま。ほかは主人の判断に回す
                 let extra_denied = self.check_extra_dirs(db, extra_dirs)?;
@@ -2266,6 +2281,7 @@ impl Core {
                 "common": Paths::read_text(&self.paths.common()),
                 "manager_model": r.manager.model,
                 "patrol_minutes": r.patrol_minutes,
+                "watches": r.watches,
                 "max_workers": r.limits.max_workers,
                 "max_starts_per_day": r.limits.max_starts_per_day,
             })
@@ -2677,6 +2693,7 @@ impl Core {
             manager_workdir: self.manager_workdir(&rules)?,
             data_dir: self.paths.data.display().to_string(),
             rules_path: self.paths.rules().display().to_string(),
+            watches: rules.watches.clone(),
         })
     }
 
@@ -2730,6 +2747,23 @@ impl Core {
         // 読めない規則ファイルは上書きしない（人が書いた内容を消さないため）
         let mut rules = Rules::load(&self.paths.rules())?;
         rules.workers = workers;
+        if let Some(ws) = &input.watches {
+            rules.watches = check_watches(ws)?;
+        }
+        // 見張りが使う作業種別が無くなっていないか（名前を変えた・消したとき）
+        for w in &rules.watches {
+            if !rules
+                .workers
+                .iter()
+                .any(|x| x.name.as_deref() == Some(w.work_type.as_str()))
+            {
+                bail!(
+                    "見張り「{}」が使う作業種別「{}」がありません（見張りの作業種別も直してください）",
+                    w.name,
+                    w.work_type
+                );
+            }
+        }
         let manager_model = norm_model(input.manager_model.clone()).context("manager")?;
         let model_changed = rules.manager.model != manager_model;
         rules.manager.model = manager_model;
@@ -3322,6 +3356,36 @@ fn line_diff(old: &str, new: &str) -> String {
     out.join("\n")
 }
 
+/// 見張りの形を確かめ、前後の空白を除く（作業種別があるかは、保存するときに確かめる）。
+fn check_watches(ws: &[WatchRule]) -> Result<Vec<WatchRule>> {
+    let mut out: Vec<WatchRule> = Vec::new();
+    for w in ws {
+        let name = w.name.trim();
+        if !banto_core::rules::valid_watch_name(name) {
+            bail!(
+                "見張りの名前「{name}」は使えません（英数字とハイフン。30文字まで。例: mail、teams）"
+            );
+        }
+        if out.iter().any(|x| x.name == name) {
+            bail!("見張り「{name}」が2つあります");
+        }
+        if w.interval_minutes < 1 {
+            bail!("見張り「{name}」の間隔は 1 分以上にしてください");
+        }
+        if w.instruction.trim().is_empty() {
+            bail!("見張り「{name}」に指示がありません");
+        }
+        out.push(WatchRule {
+            name: name.to_string(),
+            work_type: w.work_type.trim().to_string(),
+            interval_minutes: w.interval_minutes,
+            instruction: w.instruction.trim().to_string(),
+            paused: w.paused,
+        });
+    }
+    Ok(out)
+}
+
 /// 作業種別の名前・プロファイル・作業ディレクトリの形を確かめる（フォルダーがあるかは見ない）。
 fn check_work_type(name: &str, profile: &str, workdirs: &[String]) -> Result<()> {
     if name.trim().is_empty() {
@@ -3566,3 +3630,4 @@ mod host;
 mod settings;
 #[cfg(test)]
 mod tests;
+mod watch;

@@ -151,7 +151,7 @@ pub fn list(env: &Env) -> Vec<Value> {
             ),
             tool(
                 "request_settings_change",
-                "設定の変更を管理アプリに依頼する。主人の設定の画面でできること（作業種別の追加・変更・名前の変更・削除、ブラウザーで開いてよいサイト、ホストの内線（naisen）、覚え書き、共通の指示、manager のモデル、ワーカーの上限、見回りの間隔）は、すべてこれで頼める。主人がチャットで承認したときだけ反映する。今の値は read_board の allowed.workers と settings にある。指定しなかった項目は変わらない。トークンは扱えない（主人に設定の画面で入れてもらう）。結果は受け取り箱に届く。",
+                "設定の変更を管理アプリに依頼する。主人の設定の画面でできること（作業種別の追加・変更・名前の変更・削除、ブラウザーで開いてよいサイト、ホストの内線（naisen）、覚え書き、共通の指示、manager のモデル、ワーカーの上限、見回りの間隔、見張り）は、すべてこれで頼める。主人がチャットで承認したときだけ反映する。今の値は read_board の allowed.workers と settings にある。指定しなかった項目は変わらない。トークンは扱えない（主人に設定の画面で入れてもらう）。結果は受け取り箱に届く。",
                 json!({
                     "work_types": {
                         "type": "array",
@@ -178,6 +178,21 @@ pub fn list(env: &Env) -> Vec<Value> {
                     "max_workers": { "type": "integer", "description": "同時に動かすワーカーの上限" },
                     "max_starts_per_day": { "type": "integer", "description": "1日に起動してよい回数" },
                     "patrol_minutes": { "type": "integer", "description": "見回りの間隔（分。0 で止める）" },
+                    "watches": {
+                        "type": "array",
+                        "description": "見張り（メール・Teams などの新着を、決まった間隔でワーカーに確かめさせる）。全部で置き換える（今の値は read_board の settings.watches。空の配列で全部やめる）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "見張りの名前（英数字とハイフン。例: mail）。ワーカーの名前は worker-<name>" },
+                                "work_type": { "type": "string", "description": "起動する作業種別の名前" },
+                                "interval_minutes": { "type": "integer", "description": "確かめる間隔（分）" },
+                                "instruction": { "type": "string", "description": "毎回送る指示（何をどう確かめるか）" },
+                                "paused": { "type": "boolean", "description": "止めておくとき true" }
+                            },
+                            "required": ["name", "work_type", "interval_minutes", "instruction"]
+                        }
+                    },
                     "reason": { "type": "string", "description": "変えたい理由（主人に見せる）" }
                 }),
                 &[],
@@ -422,6 +437,13 @@ pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
                     max_workers: num("max_workers").map(|n| n as usize),
                     max_starts_per_day: num("max_starts_per_day").map(|n| n as usize),
                     patrol_minutes: num("patrol_minutes"),
+                    watches: match args.get("watches") {
+                        Some(v) => Some(
+                            serde_json::from_value(v.clone())
+                                .context("watches の形が正しくありません")?,
+                        ),
+                        None => None,
+                    },
                     reason: opt_s(args, "reason"),
                 },
             )
