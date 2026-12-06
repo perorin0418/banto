@@ -765,12 +765,15 @@ function Modal({
   onClose,
   children,
   wide,
+  className,
   keepOnBackdrop,
 }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
   wide?: boolean;
+  /** 幅などを変えるときの、追加のクラス */
+  className?: string;
   /** 外側をクリックしても閉じない（入力の途中で失わないように） */
   keepOnBackdrop?: boolean;
 }) {
@@ -781,7 +784,7 @@ function Modal({
   }, [onClose]);
   return (
     <div className="modal-back" onMouseDown={keepOnBackdrop ? undefined : onClose}>
-      <div className={wide ? "modal wide" : "modal"} role="dialog" aria-label={title} onMouseDown={(e) => e.stopPropagation()}>
+      <div className={["modal", wide && "wide", className].filter(Boolean).join(" ")} role="dialog" aria-label={title} onMouseDown={(e) => e.stopPropagation()}>
         <h3>{title}</h3>
         {children}
       </div>
@@ -1598,7 +1601,7 @@ function CardDialog({
     api.cardHistory(card.id).then(setHist).catch(() => setHist([]));
   }, [card.id]);
   return (
-    <Modal title={`#${card.id} ${card.title}`} onClose={onClose} wide>
+    <Modal title={`#${card.id} ${card.title}`} onClose={onClose} wide className="card-modal">
       <dl className="card-facts">
         {card.source && (
           <>
@@ -1649,31 +1652,38 @@ function CardDialog({
           <button className="btn small" onClick={() => onSendBack(card)}>差し戻す</button>
         </div>
       )}
-      {card.note && (
-        <section className="card-section">
-          <h4>メモ</h4>
-          <div className="card-note-full">
-            <RichText text={card.note} />
-          </div>
-        </section>
-      )}
-      <CardConversation
-        card={card.id}
-        sendKey={sendKey}
-        tokenSet={tokenSet}
-        rev={chatRev}
-        onSent={onChatSent}
-        manager={manager}
-        lastManagerId={lastManagerId}
-      />
-      <h4>履歴</h4>
-      <ol className="history">
-        {(hist ?? []).map(([at, actor, d], i) => (
-          <li key={i}>
-            <time>{at}</time> <strong>{actor}</strong> {d}
-          </li>
-        ))}
-      </ol>
+      {/* 左にメモと履歴、右にこのカードの会話（狭い画面では縦に並べる） */}
+      <div className="card-split">
+        <div className="card-split-side">
+          {card.note && (
+            <section className="card-section">
+              <h4>メモ</h4>
+              <div className="card-note-full">
+                <RichText text={card.note} />
+              </div>
+            </section>
+          )}
+          <section className="card-section">
+            <h4>履歴</h4>
+            <ol className="history">
+              {(hist ?? []).map(([at, actor, d], i) => (
+                <li key={i}>
+                  <time>{at}</time> <strong>{actor}</strong> {d}
+                </li>
+              ))}
+            </ol>
+          </section>
+        </div>
+        <CardConversation
+          card={card.id}
+          sendKey={sendKey}
+          tokenSet={tokenSet}
+          rev={chatRev}
+          onSent={onChatSent}
+          manager={manager}
+          lastManagerId={lastManagerId}
+        />
+      </div>
       {err && <p className="form-error">{err}</p>}
       {confirm && (
         <p className="form-error">
