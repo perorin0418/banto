@@ -63,7 +63,18 @@ fn koya_run_args(spec: &ContainerSpec) -> Vec<String> {
 
 /// ホストのパスを、koya がコンテナの中で使うパスにする。
 /// Windows のパス（D:\a\b）は /d/a/b、ほかはそのまま（koya の決まり。2026-12-05 に Windows のコンテナで確認）。
+/// ネットワーク上のパス（\\server\share\a）は /unc/server/share/a（koya v0.17.0 の UNC.ContainerPath と同じ）。
 pub fn container_path(host: &str) -> String {
+    if let Some(rest) = host.strip_prefix("\\\\") {
+        let parts: Vec<&str> = rest.split('\\').filter(|x| !x.is_empty()).collect();
+        // WSL のパス（\\wsl$\...）は koya が CIFS にしないので、そのまま
+        let wsl = parts
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("wsl$") || s.eq_ignore_ascii_case("wsl.localhost"));
+        if parts.len() >= 2 && !wsl {
+            return format!("/unc/{}", parts.join("/"));
+        }
+    }
     let b = host.as_bytes();
     if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
         let rest = host[2..].replace('\\', "/");
@@ -390,10 +401,43 @@ mod tests {
     }
 
     #[test]
+    fn network_folder_is_mounted_by_koya() {
+        // 共有フォルダーは -v にそのまま書き、koya（v0.17.0〜）が CIFS でつなぐ
+        let spec = super::ContainerSpec {
+            profile: "banto-worker".into(),
+            workdir: "/x/space".into(),
+            mailbox_dir: "/x/mb".into(),
+            bin_dir: "/x/bin".into(),
+            read_only: false,
+            mounts: vec![
+                super::Mount {
+                    src: r"\\srv01\share\依頼書".into(),
+                    dst: super::container_path(r"\\srv01\share\依頼書"),
+                    read_only: false,
+                },
+                super::Mount {
+                    src: r"D:\repo\helm".into(),
+                    dst: super::container_path(r"D:\repo\helm"),
+                    read_only: true,
+                },
+            ],
+        };
+        let args = super::koya_run_args(&spec);
+        assert!(args.contains(&r"\\srv01\share\依頼書:/unc/srv01/share/依頼書".to_string()));
+        assert!(args.contains(&r"D:\repo\helm:/d/repo/helm:ro".to_string()));
+    }
+
+    #[test]
     fn container_paths() {
         assert_eq!(super::container_path(r"D:\work\a b\"), "/d/work/a b");
         assert_eq!(super::container_path(r"c:\x"), "/c/x");
         assert_eq!(super::container_path("/mnt/d/x/"), "/mnt/d/x");
+        assert_eq!(
+            super::container_path(r"\\srv01\share\会議\2026\"),
+            "/unc/srv01/share/会議/2026"
+        );
+        assert_eq!(super::container_path(r"\\srv01\share"), "/unc/srv01/share");
+        assert_eq!(super::container_path(r"\\wsl$\Ubuntu\x"), r"\\wsl$\Ubuntu\x");
     }
 
     #[test]

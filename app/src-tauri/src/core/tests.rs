@@ -1090,35 +1090,23 @@ fn dirs_in_text_shapes() {
         vec![a.clone()]
     );
     assert!(super::dirs_in_text(r"\\server\share と D:\ と x/y").is_empty());
+    assert_eq!(
+        super::unc_share(r"\\srv\share\会議\a").as_deref(),
+        Some(r"\\srv\share")
+    );
+    assert_eq!(super::unc_share(r"\\srv"), None);
 }
 
 #[test]
-fn network_folder_is_not_shared_as_extra() {
+fn network_folder_can_be_shared_as_extra() {
     let t = setup("");
+    // ネットワーク上だからという理由では断らない（koya v0.17.0 から -v でつなげる）。無いフォルダーは「ありません」
     let e = t
         .core
         .chat_send("見て", &[r"\\server\share\会議".into()], None)
         .unwrap_err();
-    assert!(format!("{e:#}").contains("ネットワーク上のフォルダー"));
-    assert!(
-        t.core
-            .chat_send("見て", &["//server/share".into()], None)
-            .is_err()
-    );
-    // manager が頼んでも、コンテナを作る前に断る
-    t.core.start_manager().unwrap();
-    let mut m = t.start_req("worker-1", None);
-    if let Some(Request::StartWorker { extra_dirs, .. }) = &mut m.request {
-        extra_dirs.push(r"\\server\share".into());
-    }
-    t.send("manager", m);
-    t.core.tick();
-    assert!(!t.fake.calls().iter().any(|c| c.contains("worker-1")));
-    assert!(
-        t.inbox_bodies("manager")
-            .iter()
-            .any(|x| x.contains("ネットワーク上のフォルダー"))
-    );
+    assert!(format!("{e:#}").contains("ありません"), "{e:#}");
+    assert!(!format!("{e:#}").contains("ネットワーク上"), "{e:#}");
 }
 
 #[test]
@@ -1985,25 +1973,15 @@ fn browser_sites_in_settings() {
 }
 
 #[test]
-fn network_folder_can_be_workdir_but_not_extra() {
+fn network_folder_can_be_workdir_and_extra() {
     let t = setup("");
-    // 作業ディレクトリの確かめでは、ネットワーク上だからという理由では断らない（無ければ「ありません」）
-    let e = t
-        .core
-        .paths
-        .check_workdir(r"\\server\share\会議")
-        .unwrap_err();
-    assert!(
-        !format!("{e:#}").contains("追加では見せられません"),
-        "{e:#}"
-    );
-    // 追加で見せるときは断る
-    let e = t
-        .core
-        .paths
-        .check_shareable(r"\\server\share\会議")
-        .unwrap_err();
-    assert!(format!("{e:#}").contains("追加では見せられません"));
+    // 作業ディレクトリでも追加でも、ネットワーク上だからという理由では断らない（無ければ「ありません」）
+    for e in [
+        t.core.paths.check_workdir(r"\\server\share\会議").unwrap_err(),
+        t.core.paths.check_shareable(r"\\server\share\会議").unwrap_err(),
+    ] {
+        assert!(format!("{e:#}").contains("ありません"), "{e:#}");
+    }
 }
 
 #[test]

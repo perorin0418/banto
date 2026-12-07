@@ -87,14 +87,9 @@ impl Paths {
         Ok(())
     }
 
-    /// 追加で見せてよいフォルダーか。作業ディレクトリとして渡せること（[`Paths::check_workdir`]）に加えて、
-    /// ネットワーク上のフォルダーは不可（koya が追加のマウントでネットワーク上のパスを扱えないため）。
+    /// 追加で見せてよいフォルダーか。作業ディレクトリとして渡せること（[`Paths::check_workdir`]）と同じ。
+    /// ネットワーク上のフォルダーもよい（koya v0.17.0 から、-v でも CIFS でつなぐ）。
     pub fn check_shareable(&self, dir: &str) -> Result<()> {
-        if is_unc(dir) {
-            bail!(
-                "ネットワーク上のフォルダー {dir} は、追加では見せられません（koya が追加のマウントでネットワーク上のパスを扱えないため）。作業種別の作業ディレクトリにするか、手元にコピーしたものを見せてください"
-            );
-        }
         self.check_workdir(dir)
     }
 
@@ -1514,16 +1509,6 @@ impl Core {
         extra_dirs: &[String],
         requester: Option<&str>,
     ) -> Result<Begun> {
-        // 承認を経た依頼でも、ネットワーク上のフォルダーは追加で渡せない（コンテナを作る前に止める）
-        if let Some(d) = extra_dirs.iter().find(|d| is_unc(d)) {
-            self.paths.check_shareable(d)?;
-        }
-        // 追加のフォルダーがあると作業ディレクトリも -v で渡すので、作業ディレクトリがネットワーク上だと渡せない
-        if !extra_dirs.is_empty() && is_unc(workdir) {
-            bail!(
-                "作業ディレクトリ {workdir} がネットワーク上にあるので、追加のフォルダーは見せられません（koya が追加のマウントでネットワーク上のパスを扱えないため）。追加のフォルダーなしで頼み直すか、見せたいものを作業ディレクトリの中に置いてください"
-            );
-        }
         let begun = self.start_session(
             db,
             mem,
@@ -3127,7 +3112,7 @@ fn norm_sites(sites: &[String]) -> Result<Vec<String>> {
 /// 文の中に書かれたフォルダーのパスのうち、実際にあるもの（ドライブのルートなど、広すぎるものは除く）。
 /// 引用符・かぎかっこ・バッククォートで囲んだもの（空白を含めてよい）と、囲まずに書いたもの（空白などで区切る）を拾う。
 /// 囲まずに書いたパスの後ろに言葉が続くとき（「D:\a\bにある」）は、あるフォルダーになるまで後ろから削る。
-/// ネットワーク上のパスは、追加では見せられないので拾わない。
+/// ネットワーク上のパス（\\server\share\...）も拾う（koya v0.17.0 から、追加でも見せられる）。
 fn dirs_in_text(text: &str) -> Vec<String> {
     const QUOTES: [(char, char); 5] = [
         ('`', '`'),
@@ -3143,7 +3128,7 @@ fn dirs_in_text(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |p: &str| {
         let p = p.trim();
-        if !is_unc(p) && !out.iter().any(|x| same_path(x, p)) {
+        if !out.iter().any(|x| same_path(x, p)) {
             out.push(p.to_string());
         }
     };
@@ -3175,8 +3160,12 @@ fn dirs_in_text(text: &str) -> Vec<String> {
             && !prev.is_some_and(|c| c.is_ascii_alphanumeric());
         let posix = !cfg!(windows)
             && chars[i] == '/'
+            && chars.get(i + 1) != Some(&'/')
             && prev.is_none_or(|c| c.is_whitespace() || STOP.contains(&c) || !c.is_ascii());
-        if !(drive || posix) {
+        let unc = chars[i] == '\\'
+            && chars.get(i + 1) == Some(&'\\')
+            && prev.is_none_or(|c| c.is_whitespace() || STOP.contains(&c) || !c.is_ascii());
+        if !(drive || posix || unc) {
             i += 1;
             continue;
         }
@@ -3185,6 +3174,11 @@ fn dirs_in_text(text: &str) -> Vec<String> {
             .position(|c| c.is_whitespace() || STOP.contains(c))
             .map_or(chars.len(), |n| i + n);
         let mut cand: String = chars[i..end].iter().collect();
+        // ネットワーク上のパスは、共有（\\server\share）につながらなければ削って試さない（つながらないサーバーで何度も待たない）
+        if unc && !unc_share(&cand).is_some_and(|r| dir_ok(&r)) {
+            i = end.max(i + 1);
+            continue;
+        }
         for _ in 0..80 {
             if !looks_path(&cand) {
                 break;
@@ -3209,17 +3203,26 @@ fn looks_path(p: &str) -> bool {
         && b[1] == b':'
         && (b[2] == b'\\' || b[2] == b'/');
     let posix = !cfg!(windows) && t.len() > 1 && t.starts_with('/') && !t.starts_with("//");
-    drive || posix
+    // ネットワーク上のパスは、共有（\\server\share）まであるもの
+    let unc = t.starts_with("\\\\")
+        && t[2..].split('\\').filter(|x| !x.is_empty()).count() >= 2;
+    drive || posix || unc
+}
+
+/// ネットワーク上のパスの、共有のところ（\\server\share）。
+fn unc_share(p: &str) -> Option<String> {
+    let parts: Vec<&str> = p
+        .strip_prefix("\\\\")?
+        .split('\\')
+        .filter(|x| !x.is_empty())
+        .take(2)
+        .collect();
+    (parts.len() == 2).then(|| format!("\\\\{}\\{}", parts[0], parts[1]))
 }
 
 /// あるフォルダーか。
 fn dir_ok(p: &str) -> bool {
     Path::new(p.trim()).is_dir()
-}
-
-/// ネットワーク上のパス（\\server\share\... か //server/share/...）か。
-fn is_unc(p: &str) -> bool {
-    p.starts_with("\\\\") || p.starts_with("//")
 }
 
 /// tmux の中で動かすコマンド（設計書 4.6）。
