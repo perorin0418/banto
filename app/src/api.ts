@@ -81,6 +81,19 @@ export interface ChatEntry {
   text: string;
   /** どのカードの話か。全体の話なら null */
   card: number | null;
+  /** 番頭からの質問（ask_master）。あれば、選んで答える欄にする */
+  questions?: Question[];
+}
+
+/** 番頭からの質問の1問。 */
+export interface Question {
+  text: string;
+  /** 選択肢。空なら自由に書いて答える */
+  options: string[];
+  /** 推奨する選択肢の番号（0 から） */
+  recommended?: number;
+  /** 推奨の理由・判断の材料 */
+  note?: string;
 }
 
 /** 自動アップデートの状態。 */
@@ -143,9 +156,8 @@ export const api = {
   overview: () => invoke<Overview>("overview"),
   setup: () => invoke<SetupView>("setup"),
   saveSetup: (input: SetupInput) => invoke<void>("save_setup", { input }),
-  /** dirs: ワーカーに読むだけで見せてよいフォルダー（あなたが添えたもの） */
   /** card を付けると、そのカードの話として残り、manager にもカード番号付きで届く */
-  chatSend: (text: string, dirs: string[] = [], card: number | null = null) => invoke<void>("chat_send", { text, dirs, card }),
+  chatSend: (text: string, card: number | null = null) => invoke<void>("chat_send", { text, card }),
   updateState: () => invoke<UpdateState>("update_state"),
   updateCheck: () => invoke<UpdateState>("update_check"),
   /** 準備した更新を入れ替えて、起動し直す */

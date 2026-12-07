@@ -51,6 +51,7 @@ pub fn tool_activity(input: &Value, doing: bool) -> Option<String> {
             Some(to) => (format!("{to} にメッセージを送"), "っています", "りました"),
             None => ("メッセージを送".into(), "っています", "りました"),
         },
+        (true, "ask_master") => ("あなたへの質問を送".into(), "っています", "りました"),
         (true, "request_start_worker") => (
             format!(
                 "{} の起動を頼",

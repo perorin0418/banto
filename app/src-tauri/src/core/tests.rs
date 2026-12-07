@@ -811,7 +811,7 @@ fn manager_workdir_defaults_to_data_dir() {
 fn chat_starts_manager_and_delivers_both_ways() {
     let t = setup("");
     // manager がいなければ起動してから届ける
-    t.core.chat_send("README を直して", &[], None).unwrap();
+    t.core.chat_send("README を直して", None).unwrap();
     assert!(
         t.fake
             .calls()
@@ -1045,7 +1045,7 @@ fn folders_written_in_chat_are_shared() {
     let data = t.core.paths.data.display().to_string();
     // 囲んだもの（空白を含む）と、後ろに言葉が続くもの。無いパス・ルートは拾わない
     let text = format!("レポートは`{b}`と{c}で作ってる。/no/such と / は関係ない");
-    t.core.chat_send(&text, &[], None).unwrap();
+    t.core.chat_send(&text, None).unwrap();
     let to_manager = t.inbox_bodies("manager");
     let last = to_manager.last().unwrap();
     assert!(last.contains("extra_dirs"), "{last}");
@@ -1069,7 +1069,7 @@ fn folders_written_in_chat_are_shared() {
     );
     // データディレクトリに重なるものは見せず、チャットで知らせる（発言は届ける）
     t.core
-        .chat_send(&format!("{data} を見て"), &[], None)
+        .chat_send(&format!("{data} を見て"), None)
         .unwrap();
     let chat = t.core.overview().unwrap().chat;
     assert!(
@@ -1103,7 +1103,8 @@ fn network_folder_can_be_shared_as_extra() {
     // ネットワーク上だからという理由では断らない（koya v0.17.0 から -v でつなげる）。無いフォルダーは「ありません」
     let e = t
         .core
-        .chat_send("見て", &[r"\\server\share\会議".into()], None)
+        .paths
+        .check_shareable(r"\\server\share\会議")
         .unwrap_err();
     assert!(format!("{e:#}").contains("ありません"), "{e:#}");
     assert!(!format!("{e:#}").contains("ネットワーク上"), "{e:#}");
@@ -1347,17 +1348,9 @@ fn extra_dirs_shared_in_chat() {
     fs::create_dir_all(&b).unwrap();
     fs::create_dir_all(&c).unwrap();
     let (b, c) = (b.display().to_string(), c.display().to_string());
-    // データディレクトリに重なるフォルダーは見せられない
-    let data = t.core.paths.data.display().to_string();
-    assert!(t.core.chat_send("見て", &[data], None).is_err());
-    assert!(
-        t.core
-            .chat_send("見て", &["/no/such".into()], None)
-            .is_err()
-    );
     // チャットで B を見せる
     t.core
-        .chat_send("A を直して。B も参考に", std::slice::from_ref(&b), None)
+        .chat_send(&format!("A を直して。{b} も参考に"), None)
         .unwrap();
     let to_manager = t.inbox_bodies("manager");
     assert!(
@@ -1714,7 +1707,7 @@ fn manager_prepared_and_chat_waits() {
     fs::write(t.core.paths.token(), "tok\n").unwrap();
     *t.fake.need_prep.lock().unwrap() = true;
     // 話しかけると manager の準備を始め、言葉は受け取り箱に置いておく
-    t.core.chat_send("おはよう", &[], None).unwrap();
+    t.core.chat_send("おはよう", None).unwrap();
     assert!(t.inbox_bodies("manager").iter().any(|b| b == "おはよう"));
     assert!(
         t.core
@@ -2347,7 +2340,7 @@ fn chat_per_card() {
     let card = t.core.create_card("資料作成", "").unwrap();
     // カードを開いた画面から書くと、そのカードの話として残り、manager にもカード番号付きで届く
     t.core
-        .chat_send("表は横向きにして", &[], Some(card))
+        .chat_send("表は横向きにして", Some(card))
         .unwrap();
     let inbox = t.sbox("manager").list_inbox().unwrap();
     let m = inbox
@@ -2360,7 +2353,7 @@ fn chat_per_card() {
         "（カード #{card} についての発言）\n表は横向きにして"
     )));
     // 無いカードには書けない
-    assert!(t.core.chat_send("x", &[], Some(9999)).is_err());
+    assert!(t.core.chat_send("x", Some(9999)).is_err());
     // manager の返事も、カード番号が付いていればそのカードの話。無いカードの番号なら全体の話
     t.send(
         "manager",
@@ -2396,6 +2389,41 @@ fn chat_per_card() {
     assert!(ov.card_ids.contains(&card));
     assert_eq!(t.core.card_get(card).unwrap().title, "資料作成");
     assert!(t.core.card_get(9999).is_err());
+}
+
+#[test]
+fn manager_question_shows_as_form() {
+    let t = setup("");
+    t.core.start_manager().unwrap();
+    let card = t.core.create_card("資料作成", "").unwrap();
+    let q = banto_core::Question {
+        text: "表の向きは？".into(),
+        options: vec!["縦".into(), "横".into()],
+        recommended: Some(1),
+        note: None,
+    };
+    t.send(
+        "manager",
+        Message::ask("manager", "1点あります", vec![q.clone()], Some(card)),
+    );
+    t.send(
+        "manager",
+        Message::message("manager", MASTER, "ふつうの返事", Some(card)),
+    );
+    t.core.tick();
+    let chat = t.core.card_chat(card).unwrap();
+    let asked = chat.iter().find(|c| !c.questions.is_empty()).unwrap();
+    assert_eq!(asked.questions, vec![q]);
+    // 文としても読める（通知・読み上げ・古い画面のため）
+    assert!(asked.text.contains("## 1. 表の向きは？") && asked.text.contains("B: 横（推奨）"));
+    assert!(
+        chat.iter()
+            .find(|c| c.text == "ふつうの返事")
+            .unwrap()
+            .questions
+            .is_empty()
+    );
+    assert_eq!(t.core.overview().unwrap().chat.iter().filter(|c| !c.questions.is_empty()).count(), 1);
 }
 
 #[test]

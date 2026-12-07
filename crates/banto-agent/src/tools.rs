@@ -2,7 +2,7 @@
 //! 道具を役割で絞るのは使い勝手のため。守りは管理アプリの配達係が規則で行う。
 
 use anyhow::{Context, Result, anyhow, bail};
-use banto_core::{Column, Message, Request, WorkTypePatch};
+use banto_core::{Column, Message, Question, Request, WorkTypePatch};
 use serde_json::{Value, json};
 
 use crate::{Env, Role};
@@ -78,6 +78,31 @@ pub fn list(env: &Env) -> Vec<Value> {
     ];
     if env.role == Role::Manager {
         v.extend([
+            tool(
+                "ask_master",
+                "主人に、判断してほしいことを質問する（管理アプリのチャットに、選択肢を選んで答えられる欄として出る）。1問ごとに選択肢と推奨を付ける。答えはチャットの発言として受け取り箱に届く。",
+                json!({
+                    "intro": { "type": "string", "description": "質問の前に書く一言（例: worker-1 から、決めてほしいことが2点あります）。短く" },
+                    "card": { "type": "integer", "description": "関係するカード番号。付けると、主人の画面でそのカードの会話に入る" },
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_QUESTIONS,
+                        "description": "質問。主人の判断が要るものだけを、作業が止まるものから順に",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": { "type": "string", "description": "問い。一行で" },
+                                "options": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_OPTIONS, "description": "選択肢（短く）。自由に答えてもらう問いなら空にする" },
+                                "recommended": { "type": "integer", "description": "推奨する選択肢の番号（0 から）" },
+                                "note": { "type": "string", "description": "推奨の理由や判断の材料（一、二行）" }
+                            },
+                            "required": ["text"]
+                        }
+                    }
+                }),
+                &["questions"],
+            ),
             tool(
                 "request_start_worker",
                 "ワーカーの起動を管理アプリに依頼する。作業種別（read_board の allowed.workers[].name）と、その作業ディレクトリを選ぶ。規則の範囲外なら実行されず、人に判断を求める。結果は受け取り箱に届く。",
@@ -225,6 +250,67 @@ fn opt_s(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+/// 一度に聞ける質問の数と、1問の選択肢の数の上限（多いと答えにくいため）。
+const MAX_QUESTIONS: usize = 5;
+const MAX_OPTIONS: usize = 6;
+
+/// ask_master の questions を読む。
+fn questions(args: &Value) -> Result<Vec<Question>> {
+    let items = args
+        .get("questions")
+        .and_then(Value::as_array)
+        .context("questions を指定してください")?;
+    if items.is_empty() {
+        bail!("questions が空です");
+    }
+    if items.len() > MAX_QUESTIONS {
+        bail!("一度に聞けるのは {MAX_QUESTIONS} 問までです。主人の判断が要るものに絞ってください");
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let text = q
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .with_context(|| format!("{} 問目の text がありません", i + 1))?;
+            let options: Vec<String> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|o| !o.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if options.len() > MAX_OPTIONS {
+                bail!("{} 問目の選択肢は {MAX_OPTIONS} つまでです", i + 1);
+            }
+            let recommended = match q.get("recommended").and_then(Value::as_u64) {
+                Some(r) if (r as usize) < options.len() => Some(r as usize),
+                Some(r) => bail!("{} 問目の recommended（{r}）に当たる選択肢がありません", i + 1),
+                None => None,
+            };
+            Ok(Question {
+                text: text.to_string(),
+                options,
+                recommended,
+                note: q
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string),
+            })
+        })
+        .collect()
+}
+
 fn opt_i(args: &Value, key: &str) -> Option<i64> {
     args.get(key).and_then(Value::as_i64)
 }
@@ -265,6 +351,21 @@ pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
             env.sbox.put_outbox(&m)?;
             Ok(format!(
                 "送りました（{}）。配ってよいかは管理アプリが決めます。",
+                m.id
+            ))
+        }
+        "ask_master" => {
+            manager_only(env, name)?;
+            let qs = questions(args)?;
+            let m = Message::ask(
+                &env.name,
+                opt_s(args, "intro").as_deref().unwrap_or(""),
+                qs,
+                opt_i(args, "card"),
+            );
+            env.sbox.put_outbox(&m)?;
+            Ok(format!(
+                "主人に質問を送りました（{}）。答えはチャットの発言として届きます。",
                 m.id
             ))
         }
@@ -493,6 +594,32 @@ mod tests {
         let (_d, e) = env(Role::Worker);
         assert!(call(&e, "request_stop_worker", &json!({"name":"worker-1"})).is_err());
         assert!(e.sbox.list_outbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ask_master_puts_questions() {
+        let (_d, w) = env(Role::Worker);
+        let q = json!({"questions":[{"text":"どっち？","options":["A案","B案"],"recommended":1}]});
+        assert!(call(&w, "ask_master", &q).is_err());
+        let (_d, e) = env(Role::Manager);
+        call(&e, "ask_master", &json!({"intro":"2点あります","card":3,"questions":[
+            {"text":"どっち？","options":["A案"," ","B案"],"recommended":1,"note":"速い"},
+            {"text":"締め切りは？"}
+        ]}))
+        .unwrap();
+        let out = e.sbox.list_outbox().unwrap();
+        assert_eq!(out.len(), 1);
+        let m = &out[0].1;
+        assert_eq!((m.to.as_str(), m.card), ("master", Some(3)));
+        assert_eq!(m.questions.len(), 2);
+        assert_eq!(m.questions[0].options, vec!["A案", "B案"]);
+        assert_eq!(m.questions[0].recommended, Some(1));
+        assert!(m.questions[1].options.is_empty());
+        // 推奨が選択肢に無い・多すぎるものは断る
+        let bad = json!({"questions":[{"text":"x","options":["a"],"recommended":3}]});
+        assert!(call(&e, "ask_master", &bad).is_err());
+        let many: Vec<Value> = (0..6).map(|i| json!({"text": format!("q{i}")})).collect();
+        assert!(call(&e, "ask_master", &json!({ "questions": many })).is_err());
     }
 
     #[test]

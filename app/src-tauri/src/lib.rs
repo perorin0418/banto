@@ -72,12 +72,10 @@ async fn chat_send(
     app: State<'_, App>,
     handle: AppHandle,
     text: String,
-    dirs: Option<Vec<String>>,
     card: Option<i64>,
 ) -> CmdResult<()> {
     let core = app.core.clone();
-    let dirs = dirs.unwrap_or_default();
-    let r = blocking(move || core.chat_send(&text, &dirs, card)).await;
+    let r = blocking(move || core.chat_send(&text, card)).await;
     let _ = handle.emit("overview-changed", ());
     r
 }

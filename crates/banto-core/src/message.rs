@@ -205,7 +205,52 @@ pub struct Message {
     pub body: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Request>,
+    /// 主人への質問（manager の ask_master）。あれば、チャットで選んで答えられる欄にする
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
     pub created_at: DateTime<Local>,
+}
+
+/// 主人への質問の1問。選択肢を並べ、番頭の推奨を付ける。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// 問い（一行）
+    pub text: String,
+    /// 選択肢。空なら、自由に書いて答える
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// 推奨する選択肢の番号（0 から）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<usize>,
+    /// 推奨の理由・判断の材料（短く）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 選択肢の記号（A, B, C…）。
+pub fn option_mark(i: usize) -> char {
+    char::from(b'A' + (i % 26) as u8)
+}
+
+/// 質問を、文として読める形にする（チャットの文・通知・読み上げ・古い画面のため）。
+pub fn questions_text(intro: &str, qs: &[Question]) -> String {
+    let mut out = String::new();
+    if !intro.trim().is_empty() {
+        out.push_str(intro.trim());
+        out.push_str("\n\n");
+    }
+    for (i, q) in qs.iter().enumerate() {
+        out.push_str(&format!("## {}. {}\n", i + 1, q.text.trim()));
+        for (k, o) in q.options.iter().enumerate() {
+            let rec = if q.recommended == Some(k) { "（推奨）" } else { "" };
+            out.push_str(&format!("- {}: {}{rec}\n", option_mark(k), o.trim()));
+        }
+        if let Some(n) = q.note.as_deref().filter(|n| !n.trim().is_empty()) {
+            out.push_str(&format!("{}\n", n.trim()));
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_string()
 }
 
 /// 番号を作る。同じミリ秒の中でも増える順にする（配る順番を保つため）。
@@ -228,6 +273,7 @@ impl Message {
             card: None,
             body: None,
             request: None,
+            questions: Vec::new(),
             created_at: Local::now(),
         }
     }
@@ -238,6 +284,16 @@ impl Message {
             body: Some(body.to_string()),
             card,
             ..Message::new(from, to, Kind::Message)
+        }
+    }
+
+    /// 主人への質問。body には、文として読める形（[`questions_text`]）を入れる。
+    pub fn ask(from: &str, intro: &str, questions: Vec<Question>, card: Option<i64>) -> Message {
+        Message {
+            body: Some(questions_text(intro, &questions)),
+            card,
+            questions,
+            ..Message::new(from, crate::MASTER, Kind::Message)
         }
     }
 
@@ -281,6 +337,26 @@ mod tests {
         assert!(s.contains(r#""to":"banto""#));
         let back: Message = serde_json::from_str(&s).unwrap();
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn ask_roundtrip_and_text() {
+        let q = Question {
+            text: "表の向きは？".into(),
+            options: vec!["縦".into(), "横".into()],
+            recommended: Some(1),
+            note: Some("列が多いので横が読みやすい".into()),
+        };
+        let m = Message::ask("manager", "worker-1 から2点です", vec![q.clone()], Some(3));
+        assert_eq!(m.to, crate::MASTER);
+        let body = m.body.clone().unwrap();
+        assert!(body.starts_with("worker-1 から2点です\n\n## 1. 表の向きは？"), "{body}");
+        assert!(body.contains("- A: 縦\n- B: 横（推奨）"), "{body}");
+        let back: Message = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+        // 質問の無いメッセージには questions を書かない（古い版と同じ形）
+        let plain = serde_json::to_string(&Message::message("a", "b", "x", None)).unwrap();
+        assert!(!plain.contains("questions"));
     }
 
     #[test]

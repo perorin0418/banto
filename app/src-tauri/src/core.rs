@@ -1768,9 +1768,13 @@ impl Core {
                 Some(c) if db.card(c)?.is_some() => Some(c),
                 _ => None,
             };
-            db.add_chat_on(&m.from, &text, card)?;
+            db.add_chat_with(&m.from, &text, card, &m.questions)?;
             rep.alerts.push(Alert {
-                title: format!("{} からの返事", m.from),
+                title: if m.questions.is_empty() {
+                    format!("{} からの返事", m.from)
+                } else {
+                    format!("{} からの質問（{} 問）", m.from, m.questions.len())
+                },
                 body: text.chars().take(120).collect(),
             });
             return Ok(());
@@ -2911,22 +2915,16 @@ impl Core {
     }
 
     /// チャットで manager に話しかける（人の操作）。manager が動いていなければ起動する。
-    /// `dirs` は、あなたが「フォルダーを見せる」で添えたフォルダー。ワーカーに読むだけで見せてよいものとして覚え、manager に伝える。
+    /// 発言の中に書かれたフォルダーは、ワーカーに読むだけで見せてよいものとして覚え、manager に伝える。
     /// `card` は、カードを開いた画面（またはチャットをそのカードに絞ったとき）から書いたときのカード番号。
     /// そのカードの話として残し、manager にもカード番号を付けて届ける。
-    pub fn chat_send(&self, text: &str, dirs: &[String], card: Option<i64>) -> Result<()> {
+    pub fn chat_send(&self, text: &str, card: Option<i64>) -> Result<()> {
         let text = text.trim();
-        if text.is_empty() && dirs.is_empty() {
+        if text.is_empty() {
             bail!("何も書かれていません");
         }
         let mut dirs_ok: Vec<String> = Vec::new();
-        for d in dirs.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
-            self.paths.check_shareable(d)?;
-            if !dirs_ok.iter().any(|x| same_path(x, d)) {
-                dirs_ok.push(d.to_string());
-            }
-        }
-        // 発言の中に書かれたフォルダーも、主人が見せてよいとしたものとして扱う（指示はチャットでするので、書き方は問わない）
+        // 発言の中に書かれたフォルダーを、主人が見せてよいとしたものとして扱う
         let mut refused = Vec::new();
         for d in dirs_in_text(text) {
             if dirs_ok.iter().any(|x| same_path(x, &d)) {

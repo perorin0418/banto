@@ -10,7 +10,7 @@ pub mod rules;
 pub mod status;
 
 pub use mailbox::SessionBox;
-pub use message::{Column, Kind, Message, Request, WorkTypePatch};
+pub use message::{Column, Kind, Message, Question, Request, WorkTypePatch};
 pub use rules::Rules;
 pub use status::{State, Status};
 

@@ -2,7 +2,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import type { RefObject } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type WatchRule, type ChatEntry, type ArchivedCard, type BrowserWait } from "./api";
+import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type WatchRule, type ChatEntry, type Question, type ArchivedCard, type BrowserWait } from "./api";
 import { TerminalPane } from "./TerminalPane";
 import { AppNotice, CardLink, CardLinkContext, PlainText, RichText, type CardLinks } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
@@ -524,7 +524,7 @@ export default function App() {
               managerModel={ov.manager_model}
               onModel={(x) => run(() => api.setManagerModel(x))}
               tokenSet={ov.token_set}
-              onSend={(t, d, c) => api.chatSend(t, d, c).finally(refresh)}
+              onSend={(t, c) => api.chatSend(t, c).finally(refresh)}
               onTerm={() => setTerm("manager")}
               onApprove={(a) => run(() => api.approve(a.id))}
               onReject={(a) =>
@@ -881,15 +881,6 @@ function BrowserWaitText({ w, className }: { w: BrowserWait; className: string }
   );
 }
 
-/** フォルダーの印（絵文字のフォントが無い環境でも同じに見えるよう、図で描く）。 */
-function FolderIcon() {
-  return (
-    <svg className="icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden>
-      <path d="M1.5 3.5h4.2l1.5 1.6h7.3v7.4a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
 const who = (from: string) => (from === "master" ? "あなた" : from === "manager" ? "番頭" : from);
 
 /** チャットの1件。showCard なら、カードの話にそのカードを開くリンクを付ける。 */
@@ -923,7 +914,123 @@ function VoiceToggle() {
   );
 }
 
-function ChatItem({ c, showCard }: { c: ChatEntry; showCard: boolean }) {
+/** 選択肢の記号（A, B, C…）。 */
+const mark = (i: number) => String.fromCharCode(65 + (i % 26));
+
+/** 1問の答え。選んだ選択肢の番号か、書いた文。どちらも無ければ番頭に任せる */
+type QAnswer = { pick: number | null; text: string };
+
+/** 答えを、番頭に届ける発言にする。 */
+function answerText(qs: Question[], ans: QAnswer[]): string {
+  const lines = qs.map((q, i) => {
+    const a = ans[i];
+    const t = a.text.trim();
+    let v: string;
+    if (a.pick !== null) v = `${mark(a.pick)}: ${q.options[a.pick]}${t ? `（${t}）` : ""}`;
+    else if (t) v = t;
+    else v = q.recommended !== undefined ? `おまかせ（推奨の ${mark(q.recommended)}: ${q.options[q.recommended]}）` : "おまかせ";
+    return `${i + 1}. ${q.text} → ${v}`;
+  });
+  return `質問への回答:\n${lines.join("\n")}`;
+}
+
+/** 番頭の質問（ask_master）。1問ずつ枠に分け、選択肢を押して選び、まとめて答える。推奨は最初から選んでおく。 */
+function QuestionForm({ c, answered, onAnswer }: { c: ChatEntry; answered: boolean; onAnswer?: (text: string) => Promise<unknown> }) {
+  const qs = c.questions ?? [];
+  const at = c.text.indexOf("## 1. ");
+  const intro = at > 0 ? c.text.slice(0, at).trim() : "";
+  const [ans, setAns] = useState<QAnswer[]>(() => qs.map((q) => ({ pick: q.recommended ?? null, text: "" })));
+  const [sent, setSent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const done = answered || sent;
+  const set = (i: number, a: Partial<QAnswer>) => setAns(ans.map((x, k) => (k === i ? { ...x, ...a } : x)));
+  const submit = async () => {
+    if (!onAnswer || busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await onAnswer(answerText(qs, ans));
+      setSent(true);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="msg-body qa">
+      {intro && (
+        <div className="qa-intro">
+          <RichText text={intro} />
+        </div>
+      )}
+      {qs.map((q, i) => (
+        <fieldset key={i} className="qa-item" disabled={done}>
+          <legend className="qa-q">
+            <span className="qa-num">{i + 1}</span>
+            {q.text}
+          </legend>
+          {q.options.length > 0 && (
+            <div className="qa-options" role="radiogroup" aria-label={q.text}>
+              {q.options.map((o, k) => (
+                <button
+                  key={k}
+                  type="button"
+                  role="radio"
+                  aria-checked={ans[i].pick === k}
+                  className={`qa-option${ans[i].pick === k ? " on" : ""}`}
+                  onClick={() => set(i, { pick: ans[i].pick === k ? null : k })}
+                >
+                  <span className="qa-mark">{mark(k)}</span>
+                  <span>{o}</span>
+                  {q.recommended === k && <span className="qa-rec">推奨</span>}
+                </button>
+              ))}
+            </div>
+          )}
+          {q.note && <div className="qa-note">{q.note}</div>}
+          {!done && (
+            <input
+              className="qa-text"
+              value={ans[i].text}
+              placeholder={q.options.length ? "補足や、ほかの答え（任意）" : "答えを書く（空なら番頭に任せる）"}
+              onChange={(e) => set(i, { text: e.target.value })}
+            />
+          )}
+        </fieldset>
+      ))}
+      {err && <p className="form-error">{err}</p>}
+      <div className="qa-actions">
+        {done ? (
+          <span className="muted small">{sent ? "答えました" : "答えました（このあとの発言で）"}</span>
+        ) : (
+          <>
+            <span className="muted small">推奨を選んであります。選ばず空のままの問いは、番頭に任せます</span>
+            <button className="btn small primary" disabled={!onAnswer || busy} onClick={submit}>
+              {busy ? "送っています…" : "まとめて答える"}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** その発言のあとに、同じ話題（カード）であなたが書いていれば、答えたものとみなす。 */
+const answeredLater = (list: ChatEntry[], c: ChatEntry) => list.some((x) => x.id > c.id && x.from === "master" && x.card === c.card);
+
+function ChatItem({
+  c,
+  showCard,
+  answered = false,
+  onAnswer,
+}: {
+  c: ChatEntry;
+  showCard: boolean;
+  answered?: boolean;
+  onAnswer?: (text: string) => Promise<unknown>;
+}) {
   const links = useContext(CardLinkContext);
   const voice = useContext(VoiceContext);
   const canSpeak = c.from === "manager" && voice?.on && voice.state.state === "ready";
@@ -950,6 +1057,8 @@ function ChatItem({ c, showCard }: { c: ChatEntry; showCard: boolean }) {
         <div className="msg-body plain">
           <PlainText text={c.text} />
         </div>
+      ) : c.questions?.length ? (
+        <QuestionForm c={c} answered={answered} onAnswer={onAnswer} />
       ) : (
         <div className="msg-body rich">
           <RichText text={c.text} />
@@ -1032,34 +1141,27 @@ function ThinkingBubble({ since, manager }: { since: ChatEntry; manager: Session
   );
 }
 
-/** チャットの入力欄（フォルダーを添えるボタン付き）。番頭の欄と、カードを開いた画面で使う。 */
+/** チャットの入力欄。番頭の欄と、カードを開いた画面で使う。 */
 function ChatInput(props: {
   sendKey: SendKey;
   tokenSet: boolean;
   placeholder: string;
   rows?: number;
-  onSend: (text: string, dirs: string[]) => Promise<unknown>;
+  onSend: (text: string) => Promise<unknown>;
   onSending?: (b: boolean) => void;
 }) {
   const [text, setText] = useState("");
-  const [dirs, setDirs] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const addDirs = async () => {
-    const r = await openDialog({ directory: true, multiple: true });
-    const picked = Array.isArray(r) ? r : typeof r === "string" ? [r] : [];
-    setDirs([...dirs, ...picked.filter((p) => !dirs.includes(p))]);
-  };
   const send = async () => {
     const t = text.trim();
-    if ((!t && dirs.length === 0) || sending) return;
+    if (!t || sending) return;
     setSending(true);
     props.onSending?.(true);
     setErr(null);
     try {
-      await props.onSend(t, dirs);
+      await props.onSend(t);
       setText("");
-      setDirs([]);
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -1071,22 +1173,7 @@ function ChatInput(props: {
   return (
     <>
       {err && <p className="form-error">{err}</p>}
-      {dirs.length > 0 && (
-        <div className="chat-dirs" aria-label="見せるフォルダー">
-          {dirs.map((d) => (
-            <span className="dir-chip" key={d} title="ワーカーに読むだけで見せてよいフォルダー">
-              <FolderIcon /> {d}
-              <button className="btn ghost" aria-label={`${d} を外す`} onClick={() => setDirs(dirs.filter((x) => x !== d))}>
-                ×
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
       <div className="chat-input">
-        <button className="btn attach" title="ワーカーに読むだけで見せてよいフォルダーを添える" aria-label="フォルダーを見せる" onClick={addDirs}>
-          <FolderIcon />
-        </button>
         <textarea
           rows={props.rows ?? 3}
           value={text}
@@ -1099,7 +1186,7 @@ function ChatInput(props: {
             }
           }}
         />
-        <button className="btn primary" disabled={(!text.trim() && dirs.length === 0) || sending} onClick={send}>
+        <button className="btn primary" disabled={!text.trim() || sending} onClick={send}>
           送る
         </button>
       </div>
@@ -1121,7 +1208,7 @@ function ChatPanel(props: {
   managerModel: string | null;
   onModel: (model: string | null) => void;
   tokenSet: boolean;
-  onSend: (text: string, dirs: string[], card: number | null) => Promise<unknown>;
+  onSend: (text: string, card: number | null) => Promise<unknown>;
   onTerm: () => void;
   onApprove: (a: Approval) => void;
   onReject: (a: Approval) => void;
@@ -1217,7 +1304,13 @@ function ChatPanel(props: {
           </li>
         )}
         {shown.map((c) => (
-          <ChatItem key={c.id} c={c} showCard={filter === "all"} />
+          <ChatItem
+            key={c.id}
+            c={c}
+            showCard={filter === "all"}
+            answered={answeredLater(props.chat, c)}
+            onAnswer={(t) => props.onSend(t, c.card)}
+          />
         ))}
         {approvals.map((a) => (
           <li key={`a${a.id}`} className="msg from-app approval">
@@ -1248,7 +1341,7 @@ function ChatPanel(props: {
         tokenSet={props.tokenSet}
         placeholder={typeof filter === "number" ? `カード #${filter} について番頭に話しかける` : "番頭に話しかける"}
         onSending={setSending}
-        onSend={(t, d) => props.onSend(t, d, typeof filter === "number" ? filter : null)}
+        onSend={(t) => props.onSend(t, typeof filter === "number" ? filter : null)}
       />
     </div>
   );
@@ -1903,7 +1996,18 @@ function CardConversation(props: {
           <li className="chat-empty muted">まだありません。このカードについて番頭に伝えたいことを書いてください。</li>
         )}
         {(items ?? []).map((c) => (
-          <ChatItem key={c.id} c={c} showCard={false} />
+          <ChatItem
+            key={c.id}
+            c={c}
+            showCard={false}
+            answered={answeredLater(items ?? [], c)}
+            onAnswer={(t) =>
+              api.chatSend(t, props.card).then(() => {
+                props.onSent();
+                return api.cardChat(props.card).then(setItems);
+              })
+            }
+          />
         ))}
         {(() => {
           const w = unanswered(items ?? [], props.lastManagerId);
@@ -1915,8 +2019,8 @@ function CardConversation(props: {
         tokenSet={props.tokenSet}
         rows={2}
         placeholder={`カード #${props.card} について番頭に伝える`}
-        onSend={(t, d) =>
-          api.chatSend(t, d, props.card).then(() => {
+        onSend={(t) =>
+          api.chatSend(t, props.card).then(() => {
             props.onSent();
             return api.cardChat(props.card).then(setItems);
           })
