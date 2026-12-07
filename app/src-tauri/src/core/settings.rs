@@ -16,6 +16,8 @@ pub(super) struct SettingsPatch<'a> {
     pub max_workers: Option<usize>,
     pub max_starts_per_day: Option<usize>,
     pub patrol_minutes: Option<u64>,
+    pub patrol_days: Option<&'a Vec<String>>,
+    pub patrol_hours: Option<&'a String>,
     pub watches: Option<&'a Vec<banto_core::rules::WatchRule>>,
 }
 
@@ -30,6 +32,8 @@ impl<'a> SettingsPatch<'a> {
                 max_workers,
                 max_starts_per_day,
                 patrol_minutes,
+                patrol_days,
+                patrol_hours,
                 watches,
                 ..
             } => Some(SettingsPatch {
@@ -40,6 +44,8 @@ impl<'a> SettingsPatch<'a> {
                 max_workers: *max_workers,
                 max_starts_per_day: *max_starts_per_day,
                 patrol_minutes: *patrol_minutes,
+                patrol_days: patrol_days.as_ref(),
+                patrol_hours: patrol_hours.as_ref(),
                 watches: watches.as_ref(),
             }),
             _ => None,
@@ -53,6 +59,8 @@ pub(super) struct PlannedSettings {
     max_workers: usize,
     max_starts_per_day: usize,
     patrol_minutes: u64,
+    patrol_days: Vec<String>,
+    patrol_hours: Option<String>,
     /// 名前を変える作業種別（前・後）。覚え書きを移す
     renames: Vec<(String, String)>,
     /// 人に見せる、変わるところ
@@ -370,6 +378,21 @@ impl Core {
             p.patrol_minutes,
             0,
         )?;
+        let patrol_days = match p.patrol_days {
+            Some(d) => banto_core::rules::normalize_days(d)?,
+            None => rules.patrol_days.clone(),
+        };
+        let patrol_hours = match p.patrol_hours {
+            Some(h) => banto_core::rules::normalize_hours(h)?,
+            None => rules.patrol_hours.clone(),
+        };
+        if patrol_days != rules.patrol_days || patrol_hours != rules.patrol_hours {
+            lines.push(format!(
+                "見回りする曜日・時間帯: {} → {}",
+                banto_core::rules::describe_patrol_window(&rules.patrol_days, rules.patrol_hours.as_deref()),
+                banto_core::rules::describe_patrol_window(&patrol_days, patrol_hours.as_deref()),
+            ));
+        }
         let watches = match p.watches {
             Some(ws) => {
                 let ws = check_watches(ws)?;
@@ -390,10 +413,13 @@ impl Core {
                 manager_model,
                 token: None,
                 watches,
+                patrol: None,
             },
             max_workers,
             max_starts_per_day,
             patrol_minutes,
+            patrol_days,
+            patrol_hours,
             renames,
             description: lines
                 .iter()
@@ -417,10 +443,14 @@ impl Core {
         if rules.limits.max_workers != p.max_workers
             || rules.limits.max_starts_per_day != p.max_starts_per_day
             || rules.patrol_minutes != p.patrol_minutes
+            || rules.patrol_days != p.patrol_days
+            || rules.patrol_hours != p.patrol_hours
         {
             rules.limits.max_workers = p.max_workers;
             rules.limits.max_starts_per_day = p.max_starts_per_day;
             rules.patrol_minutes = p.patrol_minutes;
+            rules.patrol_days = p.patrol_days;
+            rules.patrol_hours = p.patrol_hours;
             self.paths.write_rules(&rules)?;
         }
         Ok(())

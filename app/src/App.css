@@ -217,7 +217,8 @@ code { font-size: 12px; word-break: break-all; }
 .ap-instruction > div { white-space: pre-wrap; }
 
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--idle); flex: none; }
-.card-top .dot { margin-left: auto; }
+.card-workers { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; font-size: 11px; }
+.card-worker { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .state-working { background: var(--ok); }
 .state-waiting { background: var(--alert); }
 .state-idle { background: var(--idle); }
@@ -398,3 +399,6 @@ code { font-size: 12px; word-break: break-all; }
 .btn.voice-failed { border-color: var(--alert); color: var(--alert); }
 .msg-speak { margin-left: 6px; font: inherit; font-size: 11px; color: var(--muted); background: none; border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; cursor: pointer; }
 .msg-speak:hover { color: var(--text); }
+.patrol-days { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.patrol-hours { display: flex; align-items: center; gap: 8px; }
+.patrol-hours input { width: auto; }

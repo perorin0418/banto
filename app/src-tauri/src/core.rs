@@ -350,6 +350,21 @@ pub struct SetupView {
     pub rules_path: String,
     /// 見張り
     pub watches: Vec<WatchRule>,
+    /// 見回り
+    pub patrol: PatrolSetting,
+}
+
+/// 見回りの設定（設定の画面で見せ、保存する）。
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct PatrolSetting {
+    /// 間隔（分。0 で止める）
+    pub minutes: u64,
+    /// 見回りする曜日（mon〜sun）。空なら毎日
+    #[serde(default)]
+    pub days: Vec<String>,
+    /// 見回りする時間帯（"09:00-18:00"）。無ければ一日中
+    #[serde(default)]
+    pub hours: Option<String>,
 }
 
 /// 「設定」の画面から保存する内容。
@@ -366,6 +381,9 @@ pub struct SetupInput {
     /// 見張り（全部で置き換える）。None なら変えない
     #[serde(default)]
     pub watches: Option<Vec<WatchRule>>,
+    /// 見回り。None なら変えない
+    #[serde(default)]
+    pub patrol: Option<PatrolSetting>,
 }
 
 /// 同じ未読に何回まで知らせるか（読まずに入力待ちに戻るのを繰り返したときに止める）。
@@ -2165,6 +2183,10 @@ impl Core {
         let Some(m) = sessions.iter().find(|s| s.role == "manager") else {
             return Ok(());
         };
+        // 見回りする曜日・時間帯の外では入れない（時間帯に入ったら、間隔が過ぎていればすぐ入れる）
+        if !rules.patrol_open(now().naive_local()) {
+            return Ok(());
+        }
         let last = *mem.last_patrol.get_or_insert_with(now);
         if now() - last < Duration::minutes(rules.patrol_minutes as i64) {
             return Ok(());
@@ -2270,6 +2292,8 @@ impl Core {
                 "common": Paths::read_text(&self.paths.common()),
                 "manager_model": r.manager.model,
                 "patrol_minutes": r.patrol_minutes,
+                "patrol_days": r.patrol_days,
+                "patrol_hours": r.patrol_hours,
                 "watches": r.watches,
                 "max_workers": r.limits.max_workers,
                 "max_starts_per_day": r.limits.max_starts_per_day,
@@ -2683,6 +2707,11 @@ impl Core {
             data_dir: self.paths.data.display().to_string(),
             rules_path: self.paths.rules().display().to_string(),
             watches: rules.watches.clone(),
+            patrol: PatrolSetting {
+                minutes: rules.patrol_minutes,
+                days: rules.patrol_days.clone(),
+                hours: rules.patrol_hours.clone(),
+            },
         })
     }
 
@@ -2752,6 +2781,11 @@ impl Core {
                     w.work_type
                 );
             }
+        }
+        if let Some(p) = &input.patrol {
+            rules.patrol_minutes = p.minutes;
+            rules.patrol_days = banto_core::rules::normalize_days(&p.days)?;
+            rules.patrol_hours = banto_core::rules::normalize_hours(p.hours.as_deref().unwrap_or(""))?;
         }
         let manager_model = norm_model(input.manager_model.clone()).context("manager")?;
         let model_changed = rules.manager.model != manager_model;

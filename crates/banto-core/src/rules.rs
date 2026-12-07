@@ -11,6 +11,12 @@ pub struct Rules {
     /// 見回りの間隔（分）。0 なら見回りしない。
     #[serde(default = "default_patrol")]
     pub patrol_minutes: u64,
+    /// 見回りする曜日（mon・tue・wed・thu・fri・sat・sun）。空なら毎日。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patrol_days: Vec<String>,
+    /// 見回りする時間帯（"09:00-18:00"）。無ければ一日中。終わりが始まりより前なら、日をまたぐ（"22:00-06:00"）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patrol_hours: Option<String>,
     /// 配ってよい宛先。
     #[serde(default)]
     pub routes: Vec<Route>,
@@ -64,6 +70,87 @@ pub fn valid_watch_name(name: &str) -> bool {
 
 fn default_patrol() -> u64 {
     15
+}
+
+/// 曜日の書き方（月曜から）。規則ファイルには英語の略で書く。
+pub const DAYS: [(&str, &str); 7] = [
+    ("mon", "月"),
+    ("tue", "火"),
+    ("wed", "水"),
+    ("thu", "木"),
+    ("fri", "金"),
+    ("sat", "土"),
+    ("sun", "日"),
+];
+
+/// 曜日を、規則ファイルの書き方（mon など）にそろえ、月曜からの順に並べる。「月」「月曜」「Monday」も受け付ける。
+pub fn normalize_days(days: &[String]) -> Result<Vec<String>> {
+    let mut idx = Vec::new();
+    for d in days {
+        let d = d.trim();
+        if d.is_empty() {
+            continue;
+        }
+        let low = d.to_lowercase();
+        let i = DAYS
+            .iter()
+            .position(|(en, ja)| low.starts_with(en) || d.starts_with(ja))
+            .with_context(|| format!("曜日「{d}」が分かりません（mon〜sun か 月〜日 で書く）"))?;
+        if !idx.contains(&i) {
+            idx.push(i);
+        }
+    }
+    idx.sort_unstable();
+    // 全部の曜日は「毎日」と同じなので、空にする
+    if idx.len() == DAYS.len() {
+        return Ok(Vec::new());
+    }
+    Ok(idx.into_iter().map(|i| DAYS[i].0.to_string()).collect())
+}
+
+/// 時間帯（"09:00-18:00"）を、0 時からの分の組にする。
+pub fn parse_hours(s: &str) -> Result<(u32, u32)> {
+    let bad = || anyhow::anyhow!("時間帯「{s}」の書き方が正しくありません（例: 09:00-18:00）");
+    let (a, b) = s.split_once(['-', '〜', '~']).ok_or_else(bad)?;
+    let min = |t: &str| -> Result<u32> {
+        let (h, m) = t.trim().split_once(':').ok_or_else(bad)?;
+        let (h, m): (u32, u32) = (h.parse().map_err(|_| bad())?, m.parse().map_err(|_| bad())?);
+        // 24:00 は「その日の終わり」として受け付ける
+        if m >= 60 || h > 24 || (h == 24 && m != 0) {
+            return Err(bad());
+        }
+        Ok(h * 60 + m)
+    };
+    let (from, to) = (min(a)?, min(b)?);
+    if from == to {
+        anyhow::bail!("時間帯「{s}」の始まりと終わりが同じです");
+    }
+    Ok((from, to))
+}
+
+/// 時間帯を決まった形（"09:00-18:00"）にする。空なら None（一日中）。
+pub fn normalize_hours(s: &str) -> Result<Option<String>> {
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    let (a, b) = parse_hours(s)?;
+    Ok(Some(format!("{:02}:{:02}-{:02}:{:02}", a / 60, a % 60, b / 60, b % 60)))
+}
+
+/// 曜日と時間帯を、人が読む形にする（例: 月〜金の 09:00-18:00）。
+pub fn describe_patrol_window(days: &[String], hours: Option<&str>) -> String {
+    let d = if days.is_empty() {
+        "毎日".to_string()
+    } else {
+        days.iter()
+            .filter_map(|d| DAYS.iter().find(|(en, _)| en == d).map(|(_, ja)| *ja))
+            .collect::<Vec<_>>()
+            .join("・")
+    };
+    match hours {
+        Some(h) => format!("{d}の {h}"),
+        None => format!("{d}の一日中"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -163,7 +250,35 @@ impl Rules {
     }
 
     pub fn parse(text: &str) -> Result<Rules> {
-        Ok(serde_yaml::from_str(text)?)
+        let mut r: Rules = serde_yaml::from_str(text)?;
+        r.patrol_days = normalize_days(&r.patrol_days)?;
+        r.patrol_hours = match &r.patrol_hours {
+            Some(h) => normalize_hours(h)?,
+            None => None,
+        };
+        Ok(r)
+    }
+
+    /// 今が、見回りする曜日・時間帯の中か。日をまたぐ時間帯（22:00-06:00）の明け方は、前の日の曜日で決める。
+    pub fn patrol_open(&self, at: chrono::NaiveDateTime) -> bool {
+        use chrono::{Datelike, Timelike};
+        let listed = |d: chrono::Weekday| {
+            self.patrol_days.is_empty()
+                || self
+                    .patrol_days
+                    .iter()
+                    .any(|x| x == DAYS[d.num_days_from_monday() as usize].0)
+        };
+        let day = at.weekday();
+        let Some((from, to)) = self.patrol_hours.as_deref().and_then(|h| parse_hours(h).ok()) else {
+            return listed(day);
+        };
+        let t = at.hour() * 60 + at.minute();
+        if from < to {
+            listed(day) && from <= t && t < to
+        } else {
+            (t >= from && listed(day)) || (t < to && listed(day.pred()))
+        }
     }
 
     /// 規則ファイルが無いときに書き出す初期値。
@@ -177,7 +292,17 @@ impl Rules {
         t.push_str("# banto の規則ファイル。人だけが書き換える。どのコンテナにも渡さない。\n");
         t.push_str("# 管理アプリの「設定」で保存すると、この形で書き直される（ほかのコメントは残らない）。\n\n");
         t.push_str("# 見回りの間隔（分）。manager が入力待ちのときだけ「新着と各ワーカーの状況を確認して」と入れる。0 で止める。\n");
-        t.push_str(&format!("patrol_minutes: {}\n\n", self.patrol_minutes));
+        t.push_str(&format!("patrol_minutes: {}\n", self.patrol_minutes));
+        t.push_str("# 見回りする曜日（mon tue wed thu fri sat sun）と時間帯。書かなければ毎日・一日中。\n");
+        if self.patrol_days.is_empty() {
+            t.push_str("# patrol_days: [mon, tue, wed, thu, fri]\n");
+        } else {
+            t.push_str(&format!("patrol_days: [{}]\n", self.patrol_days.join(", ")));
+        }
+        match &self.patrol_hours {
+            Some(h) => t.push_str(&format!("patrol_hours: {}\n\n", quote(h))),
+            None => t.push_str("# patrol_hours: \"09:00-18:00\"   # 終わりが始まりより前なら日をまたぐ（22:00-06:00）\n\n"),
+        }
         t.push_str("# 配ってよい宛先（送り手 → 宛先）。* は任意の文字列。banto は管理アプリ（依頼の宛先）。\n");
         if self.routes.is_empty() {
             t.push_str("routes: []\n");
@@ -442,6 +567,37 @@ workers:
 "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn patrol_window() {
+        let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+        // 2026-12-07 は月曜、12-12 は土曜
+        let r = Rules::parse("patrol_days: [月, Tuesday, wed, thu, fri]\npatrol_hours: '9:00〜18:00'").unwrap();
+        assert_eq!(r.patrol_days, vec!["mon", "tue", "wed", "thu", "fri"]);
+        assert_eq!(r.patrol_hours.as_deref(), Some("09:00-18:00"));
+        assert!(r.patrol_open(at("2026-12-07 09:00")));
+        assert!(r.patrol_open(at("2026-12-07 17:59")));
+        assert!(!r.patrol_open(at("2026-12-07 18:00")));
+        assert!(!r.patrol_open(at("2026-12-07 08:59")));
+        assert!(!r.patrol_open(at("2026-12-12 10:00")));
+        // 日をまたぐ時間帯の明け方は、前の日の曜日で決める（金曜の夜から土曜の朝まで）
+        let n = Rules::parse("patrol_days: [fri]\npatrol_hours: '22:00-06:00'").unwrap();
+        assert!(n.patrol_open(at("2026-12-11 23:00")));
+        assert!(n.patrol_open(at("2026-12-12 05:00")));
+        assert!(!n.patrol_open(at("2026-12-12 23:00")));
+        assert!(!n.patrol_open(at("2026-12-11 05:00")));
+        // 書かなければ、いつでも。全部の曜日は「毎日」にそろえる
+        let all = Rules::parse("patrol_days: [mon, tue, wed, thu, fri, sat, sun]").unwrap();
+        assert!(all.patrol_days.is_empty());
+        assert!(all.patrol_open(at("2026-12-12 03:00")));
+        // 書き出して読み直しても同じ
+        assert_eq!(Rules::parse(&r.to_text()).unwrap(), r);
+        assert_eq!(Rules::parse(&all.to_text()).unwrap(), all);
+        for bad in ["patrol_days: [xyz]", "patrol_hours: '9-18'", "patrol_hours: '09:00-09:00'", "patrol_hours: '25:00-26:00'"] {
+            assert!(Rules::parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(describe_patrol_window(&r.patrol_days, r.patrol_hours.as_deref()), "月・火・水・木・金の 09:00-18:00");
     }
 
     #[test]

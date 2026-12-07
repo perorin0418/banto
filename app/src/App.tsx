@@ -2,7 +2,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import type { RefObject } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type WorkType, type WatchRule, type ChatEntry, type Question, type ArchivedCard, type BrowserWait } from "./api";
+import { api, summarizeRequest, MODEL_SUGGESTIONS, onOverviewChanged, onUpdateChanged, type UpdateState, type Approval, type Card, type ColumnId, type Overview, type SessionView, type SetupView, type PatrolSetting, type WorkType, type WatchRule, type ChatEntry, type Question, type ArchivedCard, type BrowserWait } from "./api";
 import { TerminalPane } from "./TerminalPane";
 import { AppNotice, CardLink, CardLinkContext, PlainText, RichText, type CardLinks } from "./ChatText";
 import logo from "../src-tauri/icons/icon.svg";
@@ -699,6 +699,9 @@ function Column(props: {
         {props.cards.map((c) => {
           const a = props.approvals.get(c.id);
           const worker = c.assignee ? props.live.get(c.assignee) : undefined;
+          // このカードで動いているワーカー。いなければ、manager が書いた担当を出す
+          const workers = [...props.live.values()].filter((s) => s.role === "worker" && s.card === c.id);
+          if (worker && !workers.includes(worker)) workers.unshift(worker);
           return (
             <article
               key={c.id}
@@ -723,9 +726,24 @@ function Column(props: {
                     新着 {props.unread(c.id)}
                   </span>
                 )}
-                {worker && <span className={`dot state-${worker.state ?? "start"}`} title={`${worker.name}: ${worker.state_label}`} />}
               </div>
               <div className="card-title">{c.title}</div>
+              {workers.length > 0 ? (
+                <div className="card-workers">
+                  {workers.map((w) => (
+                    <span key={w.name} className="card-worker" title={`${w.name}: ${w.state_label}`}>
+                      <span className={`dot state-${w.preparing === "waiting" ? "waiting" : (w.state ?? "start")}`} />
+                      {w.name}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                c.assignee && (
+                  <div className="card-workers">
+                    <span className="card-worker muted" title="担当（いまは動いていない）">{c.assignee}</span>
+                  </div>
+                )
+              )}
             </article>
           );
         })}
@@ -1436,10 +1454,74 @@ function WatchEditor(props: { watches: WatchRule[]; onChange: (w: WatchRule[]) =
   );
 }
 
+const DAYS: { id: string; label: string }[] = [
+  { id: "mon", label: "月" },
+  { id: "tue", label: "火" },
+  { id: "wed", label: "水" },
+  { id: "thu", label: "木" },
+  { id: "fri", label: "金" },
+  { id: "sat", label: "土" },
+  { id: "sun", label: "日" },
+];
+
+/** 設定の「見回り」: 間隔と、見回りする曜日・時間帯。 */
+function PatrolEditor({ patrol, onChange }: { patrol: PatrolSetting; onChange: (p: PatrolSetting) => void }) {
+  // 曜日が空なら毎日（すべてに印を付けて見せる）
+  const on = (d: string) => patrol.days.length === 0 || patrol.days.includes(d);
+  const toggle = (d: string) => {
+    const cur = patrol.days.length === 0 ? DAYS.map((x) => x.id) : patrol.days;
+    const next = cur.includes(d) ? cur.filter((x) => x !== d) : [...cur, d];
+    // 1つも無いと「毎日」と見分けられないので、最後の1つは外せない（止めるときは間隔を 0 にする）
+    if (next.length === 0) return;
+    onChange({ ...patrol, days: next.length === DAYS.length ? [] : DAYS.map((x) => x.id).filter((x) => next.includes(x)) });
+  };
+  const [from, to] = (patrol.hours ?? "09:00-18:00").split("-");
+  const setHours = (f: string, t: string) => onChange({ ...patrol, hours: `${f}-${t}` });
+  return (
+    <div className="settings-body">
+      <label className="field">
+        <span>見回りの間隔（分。0 で止める）</span>
+        <input type="number" min={0} value={patrol.minutes} onChange={(e) => onChange({ ...patrol, minutes: Math.max(0, Number(e.target.value) || 0) })} />
+      </label>
+      <div className="field">
+        <span>見回りする曜日</span>
+        <div className="patrol-days">
+          {DAYS.map((d) => (
+            <label className="check" key={d.id}>
+              <input type="checkbox" checked={on(d.id)} onChange={() => toggle(d.id)} />
+              {d.label}
+            </label>
+          ))}
+        </div>
+      </div>
+      <div className="field">
+        <span>見回りする時間帯</span>
+        <label className="check">
+          <input type="checkbox" checked={patrol.hours === null} onChange={(e) => onChange({ ...patrol, hours: e.target.checked ? null : "09:00-18:00" })} />
+          一日中
+        </label>
+        {patrol.hours !== null && (
+          <div className="patrol-hours">
+            <input type="time" value={from} aria-label="始まり" onChange={(e) => setHours(e.target.value, to)} />
+            <span>〜</span>
+            <input type="time" value={to} aria-label="終わり" onChange={(e) => setHours(from, e.target.value)} />
+          </div>
+        )}
+      </div>
+      <p className="muted small">
+        見回りは、manager が入力待ちのときに「新着と、かんばんと、各ワーカーの状況を確認して」と入れる知らせです。曜日・時間帯の外では入れません。時間帯に入ると、間隔が過ぎていればすぐ入れます。
+        終わりを始まりより前にすると、日をまたぎます（例: 22:00〜06:00。明け方は前の日の曜日で決めます）。見張り（メールなどの新着の確認）とは別の設定です。
+        チャットで番頭に頼んでも変えられます。
+      </p>
+    </div>
+  );
+}
+
 /** 設定: 作業種別（ワーカーの種類ごとのプロファイルと作業ディレクトリ）と、Claude Code のトークン。タブで分ける。 */
 function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey: SendKey; onSendKey: (k: SendKey) => void }) {
   const [cur, setCur] = useState<SetupView | null>(null);
-  const [tab, setTab] = useState<"types" | "watches" | "common" | "manager" | "token" | "keys" | "paths">("types");
+  const [tab, setTab] = useState<"types" | "watches" | "patrol" | "common" | "manager" | "token" | "keys" | "paths">("types");
+  const [patrol, setPatrol] = useState<PatrolSetting>({ minutes: 15, days: [], hours: null });
   const [watches, setWatches] = useState<WatchRule[]>([]);
   const [common, setCommon] = useState("");
   const [managerModel, setManagerModel] = useState("");
@@ -1457,6 +1539,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
         setManagerModel(v.manager_model ?? "");
         setCommon(v.common);
         setWatches(v.watches);
+        setPatrol(v.patrol);
         if (!v.token_set) setTab("token");
       })
       .catch((e) => setErr(String(e)));
@@ -1484,6 +1567,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
         common,
         token: token.trim() ? token.trim() : null,
         watches,
+        patrol,
       });
       props.onSaved();
       props.onClose();
@@ -1502,6 +1586,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
   const tabs: { id: typeof tab; label: string }[] = [
     { id: "types", label: `作業種別（${types.length}）` },
     { id: "watches", label: `見張り（${watches.length}）` },
+    { id: "patrol", label: "見回り" },
     { id: "common", label: "共通の指示" },
     { id: "manager", label: "番頭" },
     { id: "token", label: "Claude Code" },
@@ -1661,6 +1746,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
             </div>
           )}
 
+          {tab === "patrol" && <PatrolEditor patrol={patrol} onChange={setPatrol} />}
           {tab === "watches" && <WatchEditor watches={watches} onChange={setWatches} typeNames={types.map((t) => t.name.trim()).filter(Boolean)} />}
 
           {tab === "common" && (

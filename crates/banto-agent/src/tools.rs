@@ -203,6 +203,8 @@ pub fn list(env: &Env) -> Vec<Value> {
                     "max_workers": { "type": "integer", "description": "同時に動かすワーカーの上限" },
                     "max_starts_per_day": { "type": "integer", "description": "1日に起動してよい回数" },
                     "patrol_minutes": { "type": "integer", "description": "見回りの間隔（分。0 で止める）" },
+                    "patrol_days": { "type": "array", "items": { "type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] }, "description": "見回りする曜日（全部で置き換える。空の配列で毎日）" },
+                    "patrol_hours": { "type": "string", "description": "見回りする時間帯（例: 09:00-18:00。終わりが始まりより前なら日をまたぐ。空文字で一日中）" },
                     "watches": {
                         "type": "array",
                         "description": "見張り（メール・Teams などの新着を、決まった間隔でワーカーに確かめさせる）。全部で置き換える（今の値は read_board の settings.watches。空の配列で全部やめる）",
@@ -538,6 +540,8 @@ pub fn call(env: &Env, name: &str, args: &Value) -> Result<String> {
                     max_workers: num("max_workers").map(|n| n as usize),
                     max_starts_per_day: num("max_starts_per_day").map(|n| n as usize),
                     patrol_minutes: num("patrol_minutes"),
+                    patrol_days: args.get("patrol_days").map(strings),
+                    patrol_hours: opt_s(args, "patrol_hours"),
                     watches: match args.get("watches") {
                         Some(v) => Some(
                             serde_json::from_value(v.clone())

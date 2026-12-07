@@ -2,6 +2,9 @@
 
 # 見回りの間隔（分）。manager が入力待ちのときだけ「新着と各ワーカーの状況を確認して」と入れる。0 で止める。
 patrol_minutes: 15
+# 見回りする曜日（mon tue wed thu fri sat sun）と時間帯。書かなければ毎日・一日中。
+# patrol_days: [mon, tue, wed, thu, fri]
+# patrol_hours: "09:00-18:00"   # 終わりが始まりより前なら日をまたぐ（22:00-06:00）
 
 # 配ってよい宛先（送り手 → 宛先）。* は任意の文字列。banto は管理アプリ（依頼の宛先）。
 routes:

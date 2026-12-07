@@ -157,6 +157,12 @@ pub enum Request {
         /// 見回りの間隔（分。0 で止める）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         patrol_minutes: Option<u64>,
+        /// 見回りする曜日（mon〜sun。全部で置き換える。空の配列で毎日）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patrol_days: Option<Vec<String>>,
+        /// 見回りする時間帯（"09:00-18:00"。空文字で一日中）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patrol_hours: Option<String>,
         /// 見張り（全部で置き換える。空の配列で全部やめる）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         watches: Option<Vec<crate::rules::WatchRule>>,

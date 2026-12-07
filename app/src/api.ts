@@ -142,6 +142,17 @@ export interface SetupView {
   manager_workdir: string;
   data_dir: string;
   rules_path: string;
+  patrol: PatrolSetting;
+}
+
+/** 見回り（manager に決まった間隔で入れる確認の知らせ）の設定。 */
+export interface PatrolSetting {
+  /** 間隔（分。0 で止める） */
+  minutes: number;
+  /** 見回りする曜日（mon〜sun）。空なら毎日 */
+  days: string[];
+  /** 見回りする時間帯（"09:00-18:00"）。null なら一日中 */
+  hours: string | null;
 }
 
 export interface SetupInput {
@@ -150,6 +161,7 @@ export interface SetupInput {
   common: string | null;
   manager_model: string | null;
   token: string | null;
+  patrol: PatrolSetting | null;
 }
 
 export const api = {

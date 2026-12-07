@@ -715,6 +715,7 @@ fn save_setup_writes_work_types_and_token() {
             manager_model: Some(" opus ".into()),
             token: Some(" tok-9 ".into()),
             watches: None,
+            patrol: None,
         })
         .unwrap();
     let v = t.core.setup().unwrap();
@@ -750,6 +751,7 @@ fn save_setup_writes_work_types_and_token() {
             manager_model: None,
             token: Some("".into()),
             watches: None,
+            patrol: None,
         })
         .unwrap();
     assert_eq!(fs::read_to_string(t.core.paths.token()).unwrap(), "tok-9\n");
@@ -774,6 +776,7 @@ fn save_setup_writes_work_types_and_token() {
                     manager_model: None,
                     token: None,
                     watches: None,
+                    patrol: None,
                 })
                 .is_err()
         );
@@ -1938,6 +1941,7 @@ fn browser_sites_in_settings() {
         work_types: v.work_types.clone(),
         token: None,
         watches: None,
+        patrol: None,
         common: None,
         manager_model: None,
     };
@@ -1958,6 +1962,7 @@ fn browser_sites_in_settings() {
                 work_types: bad,
                 token: None,
                 watches: None,
+                patrol: None,
                 common: None,
                 manager_model: None,
             })
@@ -2001,6 +2006,7 @@ fn re_register_work_type_keeps_browser_sites() {
             work_types: v.work_types,
             token: None,
             watches: None,
+            patrol: None,
             common: None,
             manager_model: None,
         })
@@ -2109,6 +2115,7 @@ fn settings_change_from_chat_needs_approval() {
             work_types: v.work_types,
             token: Some("tok".into()),
             watches: None,
+            patrol: None,
             common: None,
             manager_model: None,
         })
@@ -2129,6 +2136,8 @@ fn settings_change_from_chat_needs_approval() {
         max_workers: Some(2),
         max_starts_per_day: None,
         patrol_minutes: Some(0),
+        patrol_days: Some(vec!["fri".into(), "mon".into(), "tue".into(), "wed".into(), "thu".into()]),
+        patrol_hours: Some("9:00-18:00".into()),
         watches: None,
         reason: Some("1つにまとめる".into()),
     };
@@ -2151,6 +2160,7 @@ fn settings_change_from_chat_needs_approval() {
         "共通の指示",
         "同時に動かすワーカーの上限: 1 → 2",
         "見回りの間隔（分。0 で止める）: 0 → 0",
+        "見回りする曜日・時間帯: 毎日の一日中 → 月・火・水・木・金の 09:00-18:00",
     ] {
         if x.contains("0 → 0") {
             assert!(!msg.text.contains(x), "変わらないものは出さない");
@@ -2171,6 +2181,9 @@ fn settings_change_from_chat_needs_approval() {
     assert_eq!(after.common, "日本語で書く\n");
     let r = Rules::load(&t.core.paths.rules()).unwrap();
     assert_eq!(r.limits.max_workers, 2);
+    assert_eq!(r.patrol_days, vec!["mon", "tue", "wed", "thu", "fri"]);
+    assert_eq!(r.patrol_hours.as_deref(), Some("09:00-18:00"));
+    assert_eq!(after.patrol.hours.as_deref(), Some("09:00-18:00"));
     // トークンはそのまま
     assert_eq!(t.core.paths.read_token().unwrap().as_deref(), Some("tok"));
     assert!(
@@ -2191,6 +2204,8 @@ fn settings_change_from_chat_needs_approval() {
                 max_workers: None,
                 max_starts_per_day: None,
                 patrol_minutes: None,
+                patrol_days: None,
+                patrol_hours: None,
                 watches: None,
                 reason: None,
             },
@@ -2220,6 +2235,8 @@ fn settings_change_from_chat_needs_approval() {
                 max_workers: None,
                 max_starts_per_day: None,
                 patrol_minutes: None,
+                patrol_days: None,
+                patrol_hours: None,
                 watches: None,
                 reason: None,
             },
@@ -2245,6 +2262,8 @@ fn settings_change_rejected() {
                 max_workers: None,
                 max_starts_per_day: None,
                 patrol_minutes: None,
+                patrol_days: None,
+                patrol_hours: None,
                 watches: None,
                 reason: None,
             },
