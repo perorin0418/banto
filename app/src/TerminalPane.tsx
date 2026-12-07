@@ -12,6 +12,40 @@ function decode(b64: string): Uint8Array {
   return out;
 }
 
+/** クリップボードに書く。使えなければ、選んだ文字をコピーする昔の方法で書く。 */
+function copyText(text: string) {
+  if (!text) return;
+  const fallback = () => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+    } finally {
+      ta.remove();
+    }
+  };
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(fallback);
+  else fallback();
+}
+
+/** OSC 52（端末の中のプログラムがクリップボードに書く知らせ。tmux でマウスで選ぶと送られる）の中身を文字にする。 */
+function osc52Text(data: string): string | null {
+  const i = data.indexOf(";");
+  if (i < 0) return null;
+  const b64 = data.slice(i + 1);
+  // "?" はクリップボードの中身を読ませる問い合わせ。読ませない
+  if (!b64 || b64 === "?") return null;
+  try {
+    return new TextDecoder().decode(decode(b64));
+  } catch {
+    return null;
+  }
+}
+
 export function TerminalPane({ name, onClose }: { name: string; onClose: () => void }) {
   const el = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +62,28 @@ export function TerminalPane({ name, onClose }: { name: string; onClose: () => v
     term.loadAddon(fit);
     term.open(el.current!);
     fit.fit();
+
+    // コピーと貼り付け。xterm.js は Ctrl+C・Ctrl+V をそのまま端末に送るので、ここで分ける
+    // - Ctrl+C: 文字を選んでいればコピー（選んでいなければ、今までどおり中断の Ctrl+C を送る）。Ctrl+Shift+C はいつもコピー
+    // - Ctrl+V・Ctrl+Shift+V: 端末に送らず、ブラウザーの貼り付けに任せる（xterm.js が貼り付けを受けて端末に送る）
+    term.attachCustomKeyEventHandler((e) => {
+      if (e.type !== "keydown" || !e.ctrlKey || e.altKey || e.metaKey) return true;
+      const k = e.key.toLowerCase();
+      if (k === "c" && (e.shiftKey || term.hasSelection())) {
+        copyText(term.getSelection());
+        term.clearSelection();
+        e.preventDefault();
+        return false;
+      }
+      if (k === "v") return false;
+      return true;
+    });
+    // tmux でマウスで選んだ文字（OSC 52 で届く）をクリップボードに入れる
+    const osc = term.parser.registerOscHandler(52, (data) => {
+      const text = osc52Text(data);
+      if (text) copyText(text);
+      return true;
+    });
 
     let id: number | null = null;
     let disposed = false;
@@ -73,6 +129,7 @@ export function TerminalPane({ name, onClose }: { name: string; onClose: () => v
       disposed = true;
       ro.disconnect();
       sub.dispose();
+      osc.dispose();
       unlisten.forEach((u) => u.then((f) => f()));
       if (id !== null) api.termClose(id);
       term.dispose();
@@ -83,7 +140,9 @@ export function TerminalPane({ name, onClose }: { name: string; onClose: () => v
     <div className="term-overlay" role="dialog" aria-label={`${name} の画面`}>
       <div className="term-head">
         <span className="term-title">{name} の画面</span>
-        <span className="term-hint">閉じてもセッションは動き続けます</span>
+        <span className="term-hint">
+          マウスで選ぶとコピー（Shift を押しながらでも選べます。そのときは Ctrl+C でコピー）・Ctrl+V で貼り付け。閉じてもセッションは動き続けます
+        </span>
         <button className="btn ghost" onClick={onClose}>閉じる</button>
       </div>
       {error && <div className="banner error">{error}</div>}

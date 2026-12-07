@@ -1470,6 +1470,9 @@ fn common_instructions_and_self_improving_memory() {
     assert!(prompt.contains("- テストは make test"));
     assert!(prompt.contains("作業種別「開発」"));
     assert!(prompt.contains("/banto/worker-1/memory.md"));
+    // 特定の案件だけの知見は書かせない。小さいうちは整理を頼まない
+    assert!(prompt.contains("特定の案件・リポジトリ・資料・サービスだけに効く知見"));
+    assert!(!prompt.contains("整理してください"));
     // ワーカーが覚え書きを書き足して終わると、取り込み、前の版を残し、チャットに差分を出す
     fs::write(
         t.sbox("worker-1").root().join("memory.md"),
@@ -2789,4 +2792,15 @@ fn watch_worker_runs_periodically() {
     add_watch(true);
     t.core.tick();
     assert!(t.fake.calls().iter().any(|c| c == "kill worker-mail"));
+}
+
+#[test]
+fn big_memory_asks_to_tidy() {
+    let small = memory_rule("worker-1", "- a\n");
+    assert!(small.contains("今の覚え書きは 1 KB"));
+    assert!(!small.contains("整理してください"));
+    let big = "- 長い覚え書き\n".repeat(MEMORY_TIDY / 10);
+    let rule = memory_rule("worker-1", &big);
+    assert!(rule.contains("整理してください"));
+    assert!(rule.contains("8 KB 以下"));
 }
