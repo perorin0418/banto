@@ -804,6 +804,7 @@ function Modal({
   className,
   keepOnBackdrop,
   bare,
+  closeX,
 }: {
   title: string;
   onClose: () => void;
@@ -815,6 +816,8 @@ function Modal({
   keepOnBackdrop?: boolean;
   /** 見出し（title）を出さない（中で自分で出すとき。title は読み上げソフト向けの名前に使う） */
   bare?: boolean;
+  /** 右上に閉じるボタン（×）を出す（大きな画面で、下の「閉じる」まで探さなくてよいように） */
+  closeX?: boolean;
 }) {
   useEffect(() => {
     const f = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -824,6 +827,11 @@ function Modal({
   return (
     <div className="modal-back" onMouseDown={keepOnBackdrop ? undefined : onClose}>
       <div className={["modal", wide && "wide", className].filter(Boolean).join(" ")} role="dialog" aria-label={title} onMouseDown={(e) => e.stopPropagation()}>
+        {closeX && (
+          <button type="button" className="modal-x" aria-label="閉じる" title="閉じる（Esc）" onClick={onClose}>
+            ×
+          </button>
+        )}
         {!bare && <h3>{title}</h3>}
         {children}
       </div>
@@ -1962,7 +1970,7 @@ function CardDialog({
     api.cardHistory(card.id).then(setHist).catch(() => setHist([]));
   }, [card.id]);
   return (
-    <Modal title={`#${card.id} ${card.title}`} onClose={onClose} wide className="card-modal" bare>
+    <Modal title={`#${card.id} ${card.title}`} onClose={onClose} wide className="card-modal" bare closeX>
       {/* 左にタイトル・依頼元・操作・メモ・履歴、右にこのカードの会話（縦いっぱい）。狭い画面では縦に並べる */}
       <div className="card-split">
         <div className="card-split-side">
