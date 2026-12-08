@@ -83,6 +83,8 @@ export interface ChatEntry {
   card: number | null;
   /** 番頭からの質問（ask_master）。あれば、選んで答える欄にする */
   questions?: Question[];
+  /** 質問の欄から答えた発言なら、答えた質問（チャットの番号） */
+  answers?: number;
 }
 
 /** 番頭からの質問の1問。 */
@@ -143,6 +145,8 @@ export interface SetupView {
   data_dir: string;
   rules_path: string;
   patrol: PatrolSetting;
+  /** 同時に動かすワーカーの上限（見張りのワーカーは数えない） */
+  max_workers: number;
 }
 
 /** 見回り（manager に決まった間隔で入れる確認の知らせ）の設定。 */
@@ -162,14 +166,16 @@ export interface SetupInput {
   manager_model: string | null;
   token: string | null;
   patrol: PatrolSetting | null;
+  max_workers: number | null;
 }
 
 export const api = {
   overview: () => invoke<Overview>("overview"),
   setup: () => invoke<SetupView>("setup"),
   saveSetup: (input: SetupInput) => invoke<void>("save_setup", { input }),
-  /** card を付けると、そのカードの話として残り、manager にもカード番号付きで届く */
-  chatSend: (text: string, card: number | null = null) => invoke<void>("chat_send", { text, card }),
+  /** card を付けると、そのカードの話として残り、manager にもカード番号付きで届く。answering は、質問の欄から答えるときのその質問の番号 */
+  chatSend: (text: string, card: number | null = null, answering: number | null = null) =>
+    invoke<void>("chat_send", { text, card, answering }),
   updateState: () => invoke<UpdateState>("update_state"),
   updateCheck: () => invoke<UpdateState>("update_check"),
   /** 準備した更新を入れ替えて、起動し直す */

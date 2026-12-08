@@ -1,6 +1,6 @@
 // 番頭の返事の読み上げ（VOICEVOX・冥鳴ひまり）。
 // 合成は管理アプリ（VOICEVOX のコンテナ）がし、再生はここでする。
-// 読み上げを入れているあいだ、番頭の新しい返事を1文ずつ合成して再生する（次の文を先に合成しておく）。
+// 読み上げを入れているあいだ、番頭の新しい返事を短く分けて合成し、再生する（先の分を合成しておく）。
 import { createContext, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ChatEntry } from "./api";
@@ -11,6 +11,8 @@ export type VoiceState = { state: "off" | "starting" | "ready" } | { state: "fai
 export const VOICE_CREDIT = "VOICEVOX:冥鳴ひまり";
 
 const KEY = "banto.voice";
+/** 読んでいるあいだに、いくつ先まで合成しておくか */
+const AHEAD = 3;
 
 export interface Voice {
   on: boolean;
@@ -80,16 +82,19 @@ export function useVoice(chat: ChatEntry[] | undefined): Voice {
       while (queue.current.length && g === gen.current) {
         const text = queue.current.shift()!;
         const lines = await invoke<string[]>("voice_sentences", { text });
-        let next: Promise<string> | null = lines.length ? invoke<string>("voice_synth", { text: lines[0] }) : null;
+        // 合成は1つずつ順に頼み（エンジンを取り合わない）、読んでいるあいだに AHEAD 個先まで進めておく。
+        // 単位は短いので、合成が読む速さより先に進み、長めの単位が来ても待たずに続けて読める
+        let chain: Promise<unknown> = Promise.resolve();
+        const synth = (i: number): Promise<string | null> => {
+          const p = chain.then(() => (g === gen.current ? invoke<string>("voice_synth", { text: lines[i] }) : null)).catch(() => null);
+          chain = p;
+          return p;
+        };
+        const jobs = lines.slice(0, AHEAD).map((_, i) => synth(i));
         for (let i = 0; i < lines.length && g === gen.current; i++) {
-          let b64: string;
-          try {
-            b64 = await next!;
-          } catch {
-            break;
-          }
-          next = i + 1 < lines.length ? invoke<string>("voice_synth", { text: lines[i + 1] }) : null;
-          next?.catch(() => {});
+          const b64 = await jobs[i];
+          if (i + AHEAD < lines.length) jobs.push(synth(i + AHEAD));
+          if (!b64) break;
           await play(b64, g);
         }
       }

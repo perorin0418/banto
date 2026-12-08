@@ -352,6 +352,8 @@ pub struct SetupView {
     pub watches: Vec<WatchRule>,
     /// 見回り
     pub patrol: PatrolSetting,
+    /// 同時に動かすワーカーの上限（見張りのワーカーは数えない）
+    pub max_workers: usize,
 }
 
 /// 見回りの設定（設定の画面で見せ、保存する）。
@@ -384,6 +386,9 @@ pub struct SetupInput {
     /// 見回り。None なら変えない
     #[serde(default)]
     pub patrol: Option<PatrolSetting>,
+    /// 同時に動かすワーカーの上限。None なら変えない
+    #[serde(default)]
+    pub max_workers: Option<usize>,
 }
 
 /// 同じ未読に何回まで知らせるか（読まずに入力待ちに戻るのを繰り返したときに止める）。
@@ -1786,7 +1791,7 @@ impl Core {
                 Some(c) if db.card(c)?.is_some() => Some(c),
                 _ => None,
             };
-            db.add_chat_with(&m.from, &text, card, &m.questions)?;
+            db.add_chat_with(&m.from, &text, card, &m.questions, None)?;
             rep.alerts.push(Alert {
                 title: if m.questions.is_empty() {
                     format!("{} からの返事", m.from)
@@ -2712,6 +2717,7 @@ impl Core {
                 days: rules.patrol_days.clone(),
                 hours: rules.patrol_hours.clone(),
             },
+            max_workers: rules.limits.max_workers,
         })
     }
 
@@ -2781,6 +2787,12 @@ impl Core {
                     w.work_type
                 );
             }
+        }
+        if let Some(n) = input.max_workers {
+            if n < 1 {
+                bail!("同時に動かすワーカーの上限は 1 以上にしてください");
+            }
+            rules.limits.max_workers = n;
         }
         if let Some(p) = &input.patrol {
             rules.patrol_minutes = p.minutes;
@@ -2952,7 +2964,8 @@ impl Core {
     /// 発言の中に書かれたフォルダーは、ワーカーに読むだけで見せてよいものとして覚え、manager に伝える。
     /// `card` は、カードを開いた画面（またはチャットをそのカードに絞ったとき）から書いたときのカード番号。
     /// そのカードの話として残し、manager にもカード番号を付けて届ける。
-    pub fn chat_send(&self, text: &str, card: Option<i64>) -> Result<()> {
+    /// `answering` は、質問の欄（ask_master）から答えたときの、その質問のチャットの番号。その欄だけを閉じるために残す。
+    pub fn chat_send(&self, text: &str, card: Option<i64>, answering: Option<i64>) -> Result<()> {
         let text = text.trim();
         if text.is_empty() {
             bail!("何も書かれていません");
@@ -2995,7 +3008,7 @@ impl Core {
         for d in &dirs_ok {
             db.add_grant(d)?;
         }
-        db.add_chat_on(MASTER, shown.trim(), card)?;
+        db.add_chat_with(MASTER, shown.trim(), card, &[], answering)?;
         for r in &refused {
             db.add_chat_on(APP_NAME, r, card)?;
         }

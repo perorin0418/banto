@@ -716,6 +716,7 @@ fn save_setup_writes_work_types_and_token() {
             token: Some(" tok-9 ".into()),
             watches: None,
             patrol: None,
+            max_workers: None,
         })
         .unwrap();
     let v = t.core.setup().unwrap();
@@ -752,10 +753,27 @@ fn save_setup_writes_work_types_and_token() {
             token: Some("".into()),
             watches: None,
             patrol: None,
+            max_workers: None,
         })
         .unwrap();
     assert_eq!(fs::read_to_string(t.core.paths.token()).unwrap(), "tok-9\n");
     assert!(t.core.setup().unwrap().work_types.is_empty());
+    // 同時に動かすワーカーの上限も、設定の画面から変えられる（0 は断る。None なら今のまま）
+    let limit = |n: Option<usize>| SetupInput {
+        work_types: vec![],
+        common: None,
+        manager_model: None,
+        token: None,
+        watches: None,
+        patrol: None,
+        max_workers: n,
+    };
+    t.core.save_setup(limit(Some(7))).unwrap();
+    assert_eq!(t.core.setup().unwrap().max_workers, 7);
+    assert_eq!(Rules::load(&t.core.paths.rules()).unwrap().limits.max_workers, 7);
+    assert!(t.core.save_setup(limit(Some(0))).is_err());
+    t.core.save_setup(limit(None)).unwrap();
+    assert_eq!(t.core.setup().unwrap().max_workers, 7);
     // 無いフォルダー・名前の重複・使えないプロファイルは保存しない
     for bad in [
         vec![wt("開発", "banto-dev", vec!["/no/such/dir".into()], true)],
@@ -777,6 +795,7 @@ fn save_setup_writes_work_types_and_token() {
                     token: None,
                     watches: None,
                     patrol: None,
+                    max_workers: None,
                 })
                 .is_err()
         );
@@ -814,7 +833,7 @@ fn manager_workdir_defaults_to_data_dir() {
 fn chat_starts_manager_and_delivers_both_ways() {
     let t = setup("");
     // manager がいなければ起動してから届ける
-    t.core.chat_send("README を直して", None).unwrap();
+    t.core.chat_send("README を直して", None, None).unwrap();
     assert!(
         t.fake
             .calls()
@@ -1048,7 +1067,7 @@ fn folders_written_in_chat_are_shared() {
     let data = t.core.paths.data.display().to_string();
     // 囲んだもの（空白を含む）と、後ろに言葉が続くもの。無いパス・ルートは拾わない
     let text = format!("レポートは`{b}`と{c}で作ってる。/no/such と / は関係ない");
-    t.core.chat_send(&text, None).unwrap();
+    t.core.chat_send(&text, None, None).unwrap();
     let to_manager = t.inbox_bodies("manager");
     let last = to_manager.last().unwrap();
     assert!(last.contains("extra_dirs"), "{last}");
@@ -1072,7 +1091,7 @@ fn folders_written_in_chat_are_shared() {
     );
     // データディレクトリに重なるものは見せず、チャットで知らせる（発言は届ける）
     t.core
-        .chat_send(&format!("{data} を見て"), None)
+        .chat_send(&format!("{data} を見て"), None, None)
         .unwrap();
     let chat = t.core.overview().unwrap().chat;
     assert!(
@@ -1353,7 +1372,7 @@ fn extra_dirs_shared_in_chat() {
     let (b, c) = (b.display().to_string(), c.display().to_string());
     // チャットで B を見せる
     t.core
-        .chat_send(&format!("A を直して。{b} も参考に"), None)
+        .chat_send(&format!("A を直して。{b} も参考に"), None, None)
         .unwrap();
     let to_manager = t.inbox_bodies("manager");
     assert!(
@@ -1710,7 +1729,7 @@ fn manager_prepared_and_chat_waits() {
     fs::write(t.core.paths.token(), "tok\n").unwrap();
     *t.fake.need_prep.lock().unwrap() = true;
     // 話しかけると manager の準備を始め、言葉は受け取り箱に置いておく
-    t.core.chat_send("おはよう", None).unwrap();
+    t.core.chat_send("おはよう", None, None).unwrap();
     assert!(t.inbox_bodies("manager").iter().any(|b| b == "おはよう"));
     assert!(
         t.core
@@ -1942,6 +1961,7 @@ fn browser_sites_in_settings() {
         token: None,
         watches: None,
         patrol: None,
+        max_workers: None,
         common: None,
         manager_model: None,
     };
@@ -1963,6 +1983,7 @@ fn browser_sites_in_settings() {
                 token: None,
                 watches: None,
                 patrol: None,
+                max_workers: None,
                 common: None,
                 manager_model: None,
             })
@@ -2007,6 +2028,7 @@ fn re_register_work_type_keeps_browser_sites() {
             token: None,
             watches: None,
             patrol: None,
+            max_workers: None,
             common: None,
             manager_model: None,
         })
@@ -2116,6 +2138,7 @@ fn settings_change_from_chat_needs_approval() {
             token: Some("tok".into()),
             watches: None,
             patrol: None,
+            max_workers: None,
             common: None,
             manager_model: None,
         })
@@ -2359,7 +2382,7 @@ fn chat_per_card() {
     let card = t.core.create_card("資料作成", "").unwrap();
     // カードを開いた画面から書くと、そのカードの話として残り、manager にもカード番号付きで届く
     t.core
-        .chat_send("表は横向きにして", Some(card))
+        .chat_send("表は横向きにして", Some(card), None)
         .unwrap();
     let inbox = t.sbox("manager").list_inbox().unwrap();
     let m = inbox
@@ -2372,7 +2395,7 @@ fn chat_per_card() {
         "（カード #{card} についての発言）\n表は横向きにして"
     )));
     // 無いカードには書けない
-    assert!(t.core.chat_send("x", Some(9999)).is_err());
+    assert!(t.core.chat_send("x", Some(9999), None).is_err());
     // manager の返事も、カード番号が付いていればそのカードの話。無いカードの番号なら全体の話
     t.send(
         "manager",
@@ -2432,7 +2455,7 @@ fn manager_question_shows_as_form() {
     t.core.tick();
     let chat = t.core.card_chat(card).unwrap();
     let asked = chat.iter().find(|c| !c.questions.is_empty()).unwrap();
-    assert_eq!(asked.questions, vec![q]);
+    assert_eq!(asked.questions, vec![q.clone()]);
     // 文としても読める（通知・読み上げ・古い画面のため）
     assert!(asked.text.contains("## 1. 表の向きは？") && asked.text.contains("B: 横（推奨）"));
     assert!(
@@ -2443,6 +2466,33 @@ fn manager_question_shows_as_form() {
             .is_empty()
     );
     assert_eq!(t.core.overview().unwrap().chat.iter().filter(|c| !c.questions.is_empty()).count(), 1);
+    // 質問が2つ並んでいるとき、1つ目に答えても、2つ目は答えたことにならない（答えは、答えた質問の番号を持つ）
+    t.send(
+        "manager",
+        Message::ask("manager", "もう1点", vec![q.clone()], Some(card)),
+    );
+    t.core.tick();
+    let asks: Vec<i64> = t
+        .core
+        .card_chat(card)
+        .unwrap()
+        .iter()
+        .filter(|c| !c.questions.is_empty())
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(asks.len(), 2);
+    t.core
+        .chat_send("質問への回答:\n1. 表の向きは？ → B: 横", Some(card), Some(asks[0]))
+        .unwrap();
+    let answered: Vec<Option<i64>> = t
+        .core
+        .card_chat(card)
+        .unwrap()
+        .iter()
+        .filter(|c| c.from == MASTER)
+        .map(|c| c.answers)
+        .collect();
+    assert_eq!(answered, vec![Some(asks[0])]);
 }
 
 #[test]

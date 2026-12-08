@@ -42,8 +42,17 @@ const SPEAKER: &str = "冥鳴ひまり";
 const STYLE: &str = "ノーマル";
 /// 起動を待つ長さ（初回はイメージの取得があるので長め）。
 const START_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// 1文の長さの上限（これより長い文は、読点などで分ける）。
-const MAX_SENTENCE: usize = 120;
+/// 読む単位（1回に合成する長さ）の目安。合成には、およそ1字 0.04 秒かかり、合成し終えるまで鳴らせない
+/// （2026-12-07、cpu-0.26.1・冥鳴ひまり・×1.15 で、17字 0.7 秒・33字 1.2 秒・90字 4.5 秒）。
+/// そこで、最初の単位は短くして早く読み始め、あとは読んでいるあいだに先を合成しておく。
+/// 読点（、）で分ける長さ。最初の単位は、これより短くても分ける。
+const SOFT_FIRST: usize = 6;
+const SOFT: usize = 20;
+/// 読点が無いまま、この長さを超えたら、助詞の後で分ける。
+const HARD_FIRST: usize = 24;
+const HARD: usize = 45;
+/// それでも分けられないときは、ここで切る。
+const CUT: usize = 80;
 /// 1つの返事で読む長さの上限（長い報告を全部は読まない）。
 const MAX_TOTAL: usize = 600;
 
@@ -248,6 +257,9 @@ impl Voice {
         let mut query: serde_json::Value = serde_json::from_slice(&q)?;
         // 少し早めに読む（報告を聞くのに、標準の速さは遅い）
         query["speedScale"] = serde_json::json!(1.15);
+        // 前後の無音を短くする（短く分けて続けて鳴らすので、標準の 0.1 秒ずつだと、つなぎ目の間が長く聞こえる）
+        query["prePhonemeLength"] = serde_json::json!(0.05);
+        query["postPhonemeLength"] = serde_json::json!(0.05);
         let wav = self.call(
             "POST",
             &format!("/synthesis?speaker={id}"),
@@ -383,7 +395,7 @@ pub fn speech_sentences(text: &str) -> Vec<String> {
             .strip_prefix("- ")
             .or_else(|| l.strip_prefix("* "))
             .unwrap_or(l);
-        lines.push(clean_inline(l));
+        lines.push(clean_inline(&strip_marks(l)));
     }
     let joined = lines.join("\n");
     let mut out: Vec<String> = Vec::new();
@@ -395,6 +407,45 @@ pub fn speech_sentences(text: &str) -> Vec<String> {
         }
         total += s.chars().count();
         out.push(s);
+    }
+    out
+}
+
+/// チャットの飾りの記号を除く（[文字](URL) は文字だけ、{red:文字} は文字だけ、~~ == __ は消す）。
+fn strip_marks(l: &str) -> String {
+    const COLORS: [&str; 13] = [
+        "red", "赤", "orange", "橙", "オレンジ", "green", "緑", "blue", "青", "gray", "grey", "灰", "グレー",
+    ];
+    let mut out = String::new();
+    let mut rest = l;
+    while let Some(c) = rest.chars().next() {
+        // [文字](URL)
+        if c == '['
+            && let Some(close) = rest.find("](")
+            && let Some(end) = rest[close..].find(')')
+            && !rest[1..close].contains(['[', ']'])
+        {
+            out.push_str(&rest[1..close]);
+            rest = &rest[close + end + 1..];
+            continue;
+        }
+        // {red:文字}
+        if c == '{'
+            && let Some(colon) = rest.find(':')
+            && COLORS.contains(&&rest[1..colon])
+            && let Some(end) = rest.find('}')
+            && end > colon
+        {
+            out.push_str(&rest[colon + 1..end]);
+            rest = &rest[end + 1..];
+            continue;
+        }
+        if rest.starts_with("~~") || rest.starts_with("==") || rest.starts_with("__") {
+            rest = &rest[2..];
+            continue;
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
     }
     out
 }
@@ -468,9 +519,11 @@ fn card_numbers(s: &str) -> String {
     out
 }
 
-/// 句点・改行で文に分け、長い文は読点で分ける。
+/// 句点・改行で文に分け、さらに読点などで短く分ける（読み始めるまでを短くするため）。
+/// 最初の単位はとくに短くする。読点が無いまま長いときは、助詞（は・が・を・に・で・も）の後で、
+/// 次がひらがなでないところ（語の切れ目らしいところ）で分ける。
 fn split_sentences(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let push = |cur: &mut String, out: &mut Vec<String>| {
         let t = cur.trim().to_string();
@@ -479,19 +532,22 @@ fn split_sentences(s: &str) -> Vec<String> {
         }
         cur.clear();
     };
-    for c in s.chars() {
+    let hira = |c: char| ('\u{3041}'..='\u{309F}').contains(&c);
+    let cs: Vec<char> = s.chars().collect();
+    for (i, &c) in cs.iter().enumerate() {
         if c == '\n' {
             push(&mut cur, &mut out);
             continue;
         }
         cur.push(c);
         let n = cur.chars().count();
-        if matches!(c, '。' | '！' | '？' | '!' | '?')
-            || (n >= MAX_SENTENCE && matches!(c, '、' | '，' | ',' | ' '))
-        {
-            push(&mut cur, &mut out);
-        } else if n >= MAX_SENTENCE * 2 {
-            // 区切りが無いまま長すぎるときは、ここで切る
+        let first = out.is_empty();
+        let (soft, hard) = if first { (SOFT_FIRST, HARD_FIRST) } else { (SOFT, HARD) };
+        let next = cs.get(i + 1).copied();
+        let end = matches!(c, '。' | '！' | '？' | '!' | '?');
+        let comma = matches!(c, '、' | '，' | ',' | '：' | ':' | '；' | ';' | '　');
+        let particle = matches!(c, 'は' | 'が' | 'を' | 'に' | 'で' | 'も') && next.is_some_and(|x| !hira(x) && !x.is_whitespace());
+        if end || (comma && n >= soft) || (particle && n >= hard) || n >= CUT {
             push(&mut cur, &mut out);
         }
     }
@@ -557,6 +613,32 @@ mod tests {
             v.stop();
             assert!(!container_running("docker"));
         }
+    }
+
+    #[test]
+    fn sentences_are_short_and_first_is_shortest() {
+        let s = speech_sentences(
+            "カード12番の作業が終わりました、結果は確認の列に置いてあります。表は横向きにして、列の幅をそろえ、見出しに色を付けました。直してほしいところがあれば、チャットで知らせてください。",
+        );
+        assert_eq!(s[0], "カード12番の作業が終わりました、");
+        assert!(s.iter().all(|x| x.chars().count() <= CUT), "{s:?}");
+        // 2つ目からは、ある程度の長さまでまとめる（読んでいるあいだに合成が間に合う）
+        assert!(s.contains(&"表は横向きにして、列の幅をそろえ、見出しに色を付けました。".to_string()), "{s:?}");
+        let long = speech_sentences(&format!("はい。{}", "長い説明の一部です、".repeat(10)));
+        assert!(long[1..].iter().all(|x| x.chars().count() <= SOFT + 10), "{long:?}");
+        // 読点の無い長い文は、助詞の後で分ける（語の途中では切らない）
+        let s = speech_sentences("今回の作業では管理画面の一覧表示と検索条件の入力欄と並べ替えの順序を利用者の要望に合わせて見直しました。");
+        assert!(s.len() >= 2, "{s:?}");
+        assert!(s[0].chars().count() <= HARD_FIRST + 10, "{s:?}");
+        assert_eq!(s.concat(), "今回の作業では管理画面の一覧表示と検索条件の入力欄と並べ替えの順序を利用者の要望に合わせて見直しました。");
+        // 短い文はそのまま
+        assert_eq!(speech_sentences("了解しました。"), vec!["了解しました。"]);
+    }
+
+    #[test]
+    fn decorations_are_not_read() {
+        let s = speech_sentences("{red:**大事**}: [手順書](https://example.com/a) を ==必ず== 読み、~~古い版~~ __新しい版__ を使う。");
+        assert_eq!(s.concat(), "大事 : 手順書 を 必ず 読み、古い版 新しい版 を使う。");
     }
 
     #[test]

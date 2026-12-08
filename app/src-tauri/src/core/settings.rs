@@ -414,6 +414,7 @@ impl Core {
                 token: None,
                 watches,
                 patrol: None,
+                max_workers: None,
             },
             max_workers,
             max_starts_per_day,

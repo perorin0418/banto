@@ -339,6 +339,20 @@ code { font-size: 12px; word-break: break-all; }
   text-decoration: underline; text-underline-offset: 2px;
 }
 .card-link:hover { filter: brightness(1.15); }
+.worker-link { font-weight: 600; }
+/* チャットの飾り（番頭の返事の Markdown） */
+.ext-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; overflow-wrap: anywhere; }
+.ext-link:hover { filter: brightness(1.15); }
+.msg.from-me .ext-link, .msg.from-me .card-link { color: inherit; }
+.msg-body u { text-underline-offset: 3px; }
+.msg-body s { opacity: 0.7; }
+.rt-mark-hl { color: inherit; background: color-mix(in srgb, var(--warn) 28%, transparent); border-radius: 3px; padding: 0 2px; }
+.rt-color { font-weight: 600; }
+.rt-red { color: var(--alert); }
+.rt-orange { color: var(--warn); }
+.rt-green { color: var(--ok); }
+.rt-blue { color: var(--accent); }
+.rt-gray { color: var(--muted); font-weight: inherit; }
 .card-link.msg-card {
   text-decoration: none; font-size: 11px; padding: 0 6px; margin-right: 6px; border-radius: 4px;
   background: var(--surface-2); border: 1px solid var(--border);
@@ -358,15 +372,18 @@ code { font-size: 12px; word-break: break-all; }
 .card-chat { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .card-chat h4 { padding: 8px 12px 0; }
 .card-chat .chat-list { max-height: 320px; flex: none; }
-/* カードを開いた画面: 左にメモと履歴、右に会話 */
-.modal.card-modal { width: calc(100vw - 48px); max-width: none; }
-.card-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 16px; align-items: start; }
-.card-split-side { min-width: 0; }
-.card-split-side .card-section:first-child h4, .card-split > .card-chat { margin-top: 10px; }
-.card-split-side .history { max-height: 36vh; overflow-y: auto; padding-right: 4px; }
-.card-split > .card-chat .chat-list { max-height: 46vh; min-height: 200px; }
+/* カードを開いた画面: 左にタイトル・依頼元・操作・メモ・履歴、右に会話（縦いっぱい）。左は左だけでスクロールする */
+.modal.card-modal { width: calc(100vw - 48px); max-width: none; height: calc(100vh - 48px); max-height: none; overflow: hidden; display: flex; flex-direction: column; }
+.card-split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 16px; }
+.card-split-side { min-width: 0; min-height: 0; overflow-y: auto; padding-right: 6px; }
+.card-split-side > h3 { overflow-wrap: anywhere; }
+.card-split > .card-chat { min-height: 0; display: flex; flex-direction: column; margin: 0; }
+.card-split > .card-chat .chat-list { flex: 1; min-height: 0; max-height: none; }
 @media (max-width: 760px) {
-  .card-split { grid-template-columns: minmax(0, 1fr); }
+  .modal.card-modal { height: auto; max-height: 90vh; overflow: auto; display: block; }
+  .card-split { display: flex; flex-direction: column; }
+  .card-split-side { overflow: visible; padding-right: 0; }
+  .card-split > .card-chat .chat-list { flex: none; height: 50vh; }
 }
 .field-note { display: block; margin: 4px 0 8px 22px; line-height: 1.6; }
 

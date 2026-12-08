@@ -73,9 +73,10 @@ async fn chat_send(
     handle: AppHandle,
     text: String,
     card: Option<i64>,
+    answering: Option<i64>,
 ) -> CmdResult<()> {
     let core = app.core.clone();
-    let r = blocking(move || core.chat_send(&text, card)).await;
+    let r = blocking(move || core.chat_send(&text, card, answering)).await;
     let _ = handle.emit("overview-changed", ());
     r
 }

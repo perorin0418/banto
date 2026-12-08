@@ -382,7 +382,21 @@ export default function App() {
     },
     [ov],
   );
-  const cardLinks = useMemo<CardLinks>(() => ({ has: (id) => cardIds.has(id), open: openCard }), [cardIds, openCard]);
+  // ワーカーの名前から、そのワーカーのカードを引く（動いているワーカーのカード。いなければ、担当にその名前があるカードの新しいもの）
+  const workerCards = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const c of [...(ov?.cards ?? [])].sort((a, b) => a.updated_at.localeCompare(b.updated_at))) {
+      if (c.assignee) m.set(c.assignee, c.id);
+    }
+    for (const s of ov?.sessions ?? []) {
+      if (s.role === "worker" && s.card !== null) m.set(s.name, s.card);
+    }
+    return m;
+  }, [ov]);
+  const cardLinks = useMemo<CardLinks>(
+    () => ({ has: (id) => cardIds.has(id), open: openCard, worker: (name) => workerCards.get(name) ?? null }),
+    [cardIds, openCard, workerCards],
+  );
   const browserFront = (w: BrowserWait) => run(() => api.browserFront(w.worker));
   const browserDone = (w: BrowserWait) => run(() => api.browserDone(w.worker));
 
@@ -524,7 +538,7 @@ export default function App() {
               managerModel={ov.manager_model}
               onModel={(x) => run(() => api.setManagerModel(x))}
               tokenSet={ov.token_set}
-              onSend={(t, c) => api.chatSend(t, c).finally(refresh)}
+              onSend={(t, c, q) => api.chatSend(t, c, q).finally(refresh)}
               onTerm={() => setTerm("manager")}
               onApprove={(a) => run(() => api.approve(a.id))}
               onReject={(a) =>
@@ -789,6 +803,7 @@ function Modal({
   wide,
   className,
   keepOnBackdrop,
+  bare,
 }: {
   title: string;
   onClose: () => void;
@@ -798,6 +813,8 @@ function Modal({
   className?: string;
   /** 外側をクリックしても閉じない（入力の途中で失わないように） */
   keepOnBackdrop?: boolean;
+  /** 見出し（title）を出さない（中で自分で出すとき。title は読み上げソフト向けの名前に使う） */
+  bare?: boolean;
 }) {
   useEffect(() => {
     const f = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -807,7 +824,7 @@ function Modal({
   return (
     <div className="modal-back" onMouseDown={keepOnBackdrop ? undefined : onClose}>
       <div className={["modal", wide && "wide", className].filter(Boolean).join(" ")} role="dialog" aria-label={title} onMouseDown={(e) => e.stopPropagation()}>
-        <h3>{title}</h3>
+        {!bare && <h3>{title}</h3>}
         {children}
       </div>
     </div>
@@ -1021,7 +1038,7 @@ function QuestionForm({ c, answered, onAnswer }: { c: ChatEntry; answered: boole
       {err && <p className="form-error">{err}</p>}
       <div className="qa-actions">
         {done ? (
-          <span className="muted small">{sent ? "答えました" : "答えました（このあとの発言で）"}</span>
+          <span className="muted small">答えました</span>
         ) : (
           <>
             <span className="muted small">推奨を選んであります。選ばず空のままの問いは、番頭に任せます</span>
@@ -1035,8 +1052,8 @@ function QuestionForm({ c, answered, onAnswer }: { c: ChatEntry; answered: boole
   );
 }
 
-/** その発言のあとに、同じ話題（カード）であなたが書いていれば、答えたものとみなす。 */
-const answeredLater = (list: ChatEntry[], c: ChatEntry) => list.some((x) => x.id > c.id && x.from === "master" && x.card === c.card);
+/** その質問に、質問の欄から答えた発言があるか（ほかの質問への答えや、ふつうの発言では閉じない）。 */
+const answeredLater = (list: ChatEntry[], c: ChatEntry) => list.some((x) => x.from === "master" && x.answers === c.id);
 
 function ChatItem({
   c,
@@ -1226,7 +1243,7 @@ function ChatPanel(props: {
   managerModel: string | null;
   onModel: (model: string | null) => void;
   tokenSet: boolean;
-  onSend: (text: string, card: number | null) => Promise<unknown>;
+  onSend: (text: string, card: number | null, answering?: number) => Promise<unknown>;
   onTerm: () => void;
   onApprove: (a: Approval) => void;
   onReject: (a: Approval) => void;
@@ -1327,7 +1344,7 @@ function ChatPanel(props: {
             c={c}
             showCard={filter === "all"}
             answered={answeredLater(props.chat, c)}
-            onAnswer={(t) => props.onSend(t, c.card)}
+            onAnswer={(t) => props.onSend(t, c.card, c.id)}
           />
         ))}
         {approvals.map((a) => (
@@ -1522,6 +1539,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
   const [cur, setCur] = useState<SetupView | null>(null);
   const [tab, setTab] = useState<"types" | "watches" | "patrol" | "common" | "manager" | "token" | "keys" | "paths">("types");
   const [patrol, setPatrol] = useState<PatrolSetting>({ minutes: 15, days: [], hours: null });
+  const [maxWorkers, setMaxWorkers] = useState(4);
   const [watches, setWatches] = useState<WatchRule[]>([]);
   const [common, setCommon] = useState("");
   const [managerModel, setManagerModel] = useState("");
@@ -1540,6 +1558,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
         setCommon(v.common);
         setWatches(v.watches);
         setPatrol(v.patrol);
+        setMaxWorkers(v.max_workers);
         if (!v.token_set) setTab("token");
       })
       .catch((e) => setErr(String(e)));
@@ -1568,6 +1587,7 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
         token: token.trim() ? token.trim() : null,
         watches,
         patrol,
+        max_workers: maxWorkers,
       });
       props.onSaved();
       props.onClose();
@@ -1772,6 +1792,13 @@ function SetupDialog(props: { onClose: () => void; onSaved: () => void; sendKey:
                 <span>manager のモデル（空なら Claude Code の既定）</span>
                 <input list="model-list" value={managerModel} placeholder="例: opus、sonnet" onChange={(e) => setManagerModel(e.target.value)} />
               </label>
+              <label className="field">
+                <span>同時に動かすワーカーの上限（台）</span>
+                <input type="number" min={1} value={maxWorkers} onChange={(e) => setMaxWorkers(Math.max(1, Math.floor(Number(e.target.value)) || 1))} />
+              </label>
+              <p className="muted small">
+                manager が起動を頼めるワーカーの数です。上限を超える起動の依頼は、あなたの判断（承認）に回ります。準備中のワーカーも数えます。見張りのワーカーは数えません。動いているワーカーは、上限を下げても止めません。
+              </p>
               <p className="muted small">
                 保存すると、動いている manager はその場で切り替わります（既定に戻すときは、次に manager を起動したときから）。チャットの欄の上でも切り替えられます。
                 ワーカーのモデルは、作業種別の「既定のモデル」か、manager が作業を頼むときの指定で決まります。
@@ -1935,78 +1962,112 @@ function CardDialog({
     api.cardHistory(card.id).then(setHist).catch(() => setHist([]));
   }, [card.id]);
   return (
-    <Modal title={`#${card.id} ${card.title}`} onClose={onClose} wide className="card-modal">
-      <dl className="card-facts">
-        {card.source && (
-          <>
-            <dt>依頼元</dt>
-            <dd>{card.source}</dd>
-          </>
-        )}
-        {card.assignee && (
-          <>
-            <dt>担当</dt>
-            <dd>
-              {card.assignee}
-              {worker && <span className="muted">（{worker.state_label}）</span>}
-            </dd>
-          </>
-        )}
-      </dl>
-      {worker && (
-        <div className="card-dialog-row">
-          <button className={`btn small ${worker.preparing === "waiting" ? "primary" : ""}`} onClick={() => onTerm(worker.name)}>
-            {worker.preparing === "waiting" ? "画面で答える" : "画面を見る"}
-          </button>
-        </div>
-      )}
-      {browserWait && (
-        <section className="card-section approval-box">
-          <h4>ブラウザーでの操作を待っています</h4>
-          <BrowserWaitText w={browserWait} className="card-approval" />
-          <div className="card-dialog-row">
-            <button className="btn small" onClick={() => onBrowserFront(browserWait)}>Chrome を前に出す</button>
-            <button className="btn small primary" onClick={() => onBrowserDone(browserWait)}>済んだ</button>
-          </div>
-        </section>
-      )}
-      {approval && (
-        <section className="card-section approval-box">
-          <h4>承認を求めています</h4>
-          <ApprovalText a={approval} className="card-approval" open />
-          <div className="card-dialog-row">
-            <button className="btn small primary" onClick={() => onApprove(approval)}>承認</button>
-            <button className="btn small" onClick={() => onReject(approval)}>却下</button>
-          </div>
-        </section>
-      )}
-      {card.column === "review" && (
-        <div className="card-dialog-row">
-          <button className="btn small primary" onClick={() => onDone(card)}>完了にする</button>
-          <button className="btn small" onClick={() => onSendBack(card)}>差し戻す</button>
-        </div>
-      )}
-      {/* 左にメモと履歴、右にこのカードの会話（狭い画面では縦に並べる） */}
+    <Modal title={`#${card.id} ${card.title}`} onClose={onClose} wide className="card-modal" bare>
+      {/* 左にタイトル・依頼元・操作・メモ・履歴、右にこのカードの会話（縦いっぱい）。狭い画面では縦に並べる */}
       <div className="card-split">
         <div className="card-split-side">
-          {card.note && (
-            <section className="card-section">
-              <h4>メモ</h4>
-              <div className="card-note-full">
-                <RichText text={card.note} />
+          <h3>{`#${card.id} ${card.title}`}</h3>
+          <dl className="card-facts">
+            {card.source && (
+              <>
+                <dt>依頼元</dt>
+                <dd>{card.source}</dd>
+              </>
+            )}
+            {card.assignee && (
+              <>
+                <dt>担当</dt>
+                <dd>
+                  {card.assignee}
+                  {worker && <span className="muted">（{worker.state_label}）</span>}
+                </dd>
+              </>
+            )}
+          </dl>
+          {worker && (
+            <div className="card-dialog-row">
+              <button className={`btn small ${worker.preparing === "waiting" ? "primary" : ""}`} onClick={() => onTerm(worker.name)}>
+                {worker.preparing === "waiting" ? "画面で答える" : "画面を見る"}
+              </button>
+            </div>
+          )}
+          {browserWait && (
+            <section className="card-section approval-box">
+              <h4>ブラウザーでの操作を待っています</h4>
+              <BrowserWaitText w={browserWait} className="card-approval" />
+              <div className="card-dialog-row">
+                <button className="btn small" onClick={() => onBrowserFront(browserWait)}>Chrome を前に出す</button>
+                <button className="btn small primary" onClick={() => onBrowserDone(browserWait)}>済んだ</button>
               </div>
             </section>
           )}
-          <section className="card-section">
-            <h4>履歴</h4>
-            <ol className="history">
-              {(hist ?? []).map(([at, actor, d], i) => (
-                <li key={i}>
-                  <time>{at}</time> <strong>{actor}</strong> {d}
-                </li>
-              ))}
-            </ol>
-          </section>
+          {approval && (
+            <section className="card-section approval-box">
+              <h4>承認を求めています</h4>
+              <ApprovalText a={approval} className="card-approval" open />
+              <div className="card-dialog-row">
+                <button className="btn small primary" onClick={() => onApprove(approval)}>承認</button>
+                <button className="btn small" onClick={() => onReject(approval)}>却下</button>
+              </div>
+            </section>
+          )}
+          {card.column === "review" && (
+            <div className="card-dialog-row">
+              <button className="btn small primary" onClick={() => onDone(card)}>完了にする</button>
+              <button className="btn small" onClick={() => onSendBack(card)}>差し戻す</button>
+            </div>
+          )}
+              {card.note && (
+                <section className="card-section">
+                  <h4>メモ</h4>
+                  <div className="card-note-full">
+                    <RichText text={card.note} />
+                  </div>
+                </section>
+              )}
+              <section className="card-section">
+                <h4>履歴</h4>
+                <ol className="history">
+                  {(hist ?? []).map(([at, actor, d], i) => (
+                    <li key={i}>
+                      <time>{at}</time> <strong>{actor}</strong> {d}
+                    </li>
+                  ))}
+                </ol>
+              </section>
+          {err && <p className="form-error">{err}</p>}
+          {confirm && (
+            <p className="form-error">
+              カード #{card.id} を削除します。かんばんにもアーカイブにも出なくなり、戻せません。manager には削除したことを知らせます。
+            </p>
+          )}
+          <div className="modal-actions">
+            {confirm ? (
+              <>
+                <button className="btn" onClick={() => setConfirm(false)}>やめる</button>
+                <button
+                  className="btn danger-solid"
+                  onClick={async () => {
+                    try {
+                      await api.deleteCard(card.id);
+                      onDeleted();
+                      onClose();
+                    } catch (e) {
+                      setErr(String(e));
+                    }
+                  }}
+                >
+                  削除する
+                </button>
+              </>
+            ) : (
+              <>
+                <button className="btn danger" onClick={() => setConfirm(true)}>削除</button>
+                <span className="spacer" />
+                <button className="btn" onClick={onClose}>閉じる</button>
+              </>
+            )}
+          </div>
         </div>
         <CardConversation
           card={card.id}
@@ -2017,39 +2078,6 @@ function CardDialog({
           manager={manager}
           lastManagerId={lastManagerId}
         />
-      </div>
-      {err && <p className="form-error">{err}</p>}
-      {confirm && (
-        <p className="form-error">
-          カード #{card.id} を削除します。かんばんにもアーカイブにも出なくなり、戻せません。manager には削除したことを知らせます。
-        </p>
-      )}
-      <div className="modal-actions">
-        {confirm ? (
-          <>
-            <button className="btn" onClick={() => setConfirm(false)}>やめる</button>
-            <button
-              className="btn danger-solid"
-              onClick={async () => {
-                try {
-                  await api.deleteCard(card.id);
-                  onDeleted();
-                  onClose();
-                } catch (e) {
-                  setErr(String(e));
-                }
-              }}
-            >
-              削除する
-            </button>
-          </>
-        ) : (
-          <>
-            <button className="btn danger" onClick={() => setConfirm(true)}>削除</button>
-            <span className="spacer" />
-            <button className="btn" onClick={onClose}>閉じる</button>
-          </>
-        )}
       </div>
     </Modal>
   );
@@ -2088,7 +2116,7 @@ function CardConversation(props: {
             showCard={false}
             answered={answeredLater(items ?? [], c)}
             onAnswer={(t) =>
-              api.chatSend(t, props.card).then(() => {
+              api.chatSend(t, props.card, c.id).then(() => {
                 props.onSent();
                 return api.cardChat(props.card).then(setItems);
               })

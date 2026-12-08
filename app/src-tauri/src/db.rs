@@ -36,6 +36,9 @@ pub struct ChatEntry {
     /// 主人への質問（manager の ask_master）。あれば、画面で選んで答える欄にする
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<banto_core::Question>,
+    /// 質問の欄から答えた発言なら、答えた質問（チャットの番号）。その質問の欄だけを閉じる
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -169,6 +172,7 @@ impl Db {
             ("sessions", "work_type", "TEXT"),
             ("chat", "card", "INTEGER"),
             ("chat", "questions", "TEXT"),
+            ("chat", "answers", "INTEGER"),
         ] {
             let has: bool = conn
                 .prepare(&format!(
@@ -526,7 +530,7 @@ impl Db {
 
     /// カードの話としてチャットに書く（カードを開いた画面の会話にも出る）。
     pub fn add_chat_on(&self, sender: &str, text: &str, card: Option<i64>) -> Result<i64> {
-        self.add_chat_with(sender, text, card, &[])
+        self.add_chat_with(sender, text, card, &[], None)
     }
 
     /// 質問を付けてチャットに書く（text は、文として読める形）。
@@ -536,6 +540,7 @@ impl Db {
         text: &str,
         card: Option<i64>,
         questions: &[banto_core::Question],
+        answers: Option<i64>,
     ) -> Result<i64> {
         let qs = if questions.is_empty() {
             None
@@ -543,8 +548,8 @@ impl Db {
             Some(serde_json::to_string(questions)?)
         };
         self.conn.execute(
-            "INSERT INTO chat (at, sender, text, card, questions) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![now(), sender, text, card, qs],
+            "INSERT INTO chat (at, sender, text, card, questions, answers) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![now(), sender, text, card, qs, answers],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -563,6 +568,7 @@ impl Db {
                     .get::<_, Option<String>>(5)?
                     .and_then(|q| serde_json::from_str(&q).ok())
                     .unwrap_or_default(),
+                answers: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -571,7 +577,7 @@ impl Db {
     /// 新しいものから n 件を、古い順に返す。
     pub fn recent_chat(&self, n: usize) -> Result<Vec<ChatEntry>> {
         self.chat_rows(
-            "SELECT id, at, sender, text, card, questions FROM (SELECT * FROM chat ORDER BY id DESC LIMIT ?1) ORDER BY id",
+            "SELECT id, at, sender, text, card, questions, answers FROM (SELECT * FROM chat ORDER BY id DESC LIMIT ?1) ORDER BY id",
             [n as i64],
         )
     }
@@ -579,7 +585,7 @@ impl Db {
     /// そのカードの会話を、古い順に全部返す。
     pub fn card_chat(&self, card: i64) -> Result<Vec<ChatEntry>> {
         self.chat_rows(
-            "SELECT id, at, sender, text, card, questions FROM chat WHERE card = ?1 ORDER BY id",
+            "SELECT id, at, sender, text, card, questions, answers FROM chat WHERE card = ?1 ORDER BY id",
             [card],
         )
     }
